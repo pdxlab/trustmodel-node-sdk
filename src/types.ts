@@ -20,12 +20,22 @@ export interface Credits {
   [k: string]: unknown;
 }
 
-/** Normalized guardrail decision (Edge or Aurora). */
+/** Normalized guardrail decision (Edge or Aurora). Field names follow the Python
+ *  SDK's `Decision` so the two SDKs read the same way. */
 export interface Decision {
-  verdict: "allow" | "block" | "challenge" | string;
+  /** Aurora returns "allow" | "deny" | "redact". Treat anything other than "allow"
+   *  — including "" — as not allowed. */
+  verdict: "allow" | "deny" | "redact" | string;
   rule_id?: string;
   reason?: string;
-  redactions?: unknown[];
+  redactions?: string[];
+  policy_id?: string | null;
+  trust_score?: number | null;
+  latency_ms?: number;
+  /** True only on a synthesized fail-open decision. */
+  stale?: boolean;
+  /** Which transport produced the decision. */
+  source?: "edge" | "aurora";
   [k: string]: unknown;
 }
 

@@ -15,7 +15,7 @@ export interface DecideParams {
   /** Tool arguments. */
   args: Record<string, unknown>;
   subject?: string;
-  /** Canonical agent id (threads to the identity hub, TRUS-1694). */
+  /** Canonical agent id (threads to the identity hub, TRUS-1694). Required by Aurora. */
   agentId?: string;
   policyName?: string;
 }
@@ -28,21 +28,14 @@ export class AgpEndpoint {
 
   /** Decide whether a tool call is allowed. Edge first, Aurora fallback, failMode on error. */
   async decide(params: DecideParams): Promise<Decision> {
-    const body = {
-      tool: params.tool,
-      args: params.args,
-      subject: params.subject,
-      agent_id: params.agentId,
-      policy_name: params.policyName,
-    };
-
     if (this.cfg.edgeUrl) {
       try {
-        return await this.http.request<Decision>("/v1/decide", {
+        const raw = await this.http.request<Record<string, unknown>>("/v1/decide", {
           method: "POST",
           absoluteUrl: `${this.cfg.edgeUrl}/v1/decide`,
-          body,
+          body: edgeBody(params),
         });
+        return decisionFromEdge(raw);
       } catch (err) {
         // Edge unreachable → honor failMode rather than hard-failing the caller.
         if (this.cfg.failMode === "open") {
@@ -53,10 +46,13 @@ export class AgpEndpoint {
       }
     }
 
-    return this.http.request<Decision>("/api/v1/guardrails/check", {
-      method: "POST",
-      body,
-    });
+    // Aurora's /guardrails/check has its own request and response contract; the
+    // Edge body 400s there (`action_type` is required).
+    const raw = await this.http.request<Record<string, unknown>>(
+      "/api/v1/guardrails/check",
+      { method: "POST", body: auroraBody(params) },
+    );
+    return decisionFromAurora(raw);
   }
 
   /** The policy envelope bound to a governed agent. */
@@ -77,4 +73,58 @@ export class AgpEndpoint {
       `/api/v1/agentic/governed-agents/${encodeURIComponent(slug)}/trust-score/?days=${days}`,
     );
   }
+}
+
+/** Edge `POST /v1/decide` body. */
+function edgeBody(p: DecideParams): Record<string, unknown> {
+  return {
+    tool: p.tool,
+    args: p.args ?? {},
+    subject: p.subject,
+    agent_id: p.agentId,
+    policy_name: p.policyName,
+  };
+}
+
+/** Aurora `POST /api/v1/guardrails/check` body — field names per aurora-gateway
+ *  `GuardrailsCheckRequestSerializer`. `policy_name` is omitted, not defaulted, when the
+ *  caller gives none: Aurora resolves an omitted name to the tenant's primary policy
+ *  (TRUS-1900). */
+function auroraBody(p: DecideParams): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    agent_id: p.agentId,
+    action_type: p.tool,
+    action_payload: p.args ?? {},
+  };
+  if (p.policyName !== undefined) body.policy_name = p.policyName;
+  if (p.subject !== undefined) body.subject_id = p.subject;
+  return body;
+}
+
+function decisionFromEdge(raw: Record<string, unknown> | null): Decision {
+  const r = raw ?? {};
+  return { ...r, verdict: String(r.verdict ?? ""), source: "edge" };
+}
+
+/** Aurora answers `{decision, policy_id, reason, trust_score, evidence, latency_ms}`;
+ *  `rule_id` and `redactions` live under `evidence`. A missing `decision` becomes "",
+ *  never "allow". */
+function decisionFromAurora(raw: Record<string, unknown> | null): Decision {
+  const r = raw ?? {};
+  const evidence =
+    r.evidence && typeof r.evidence === "object" && !Array.isArray(r.evidence)
+      ? (r.evidence as Record<string, unknown>)
+      : {};
+  const policyId = typeof r.policy_id === "string" && r.policy_id.trim() ? r.policy_id : null;
+  return {
+    verdict: String(r.decision ?? ""),
+    rule_id: String(evidence.rule_id ?? ""),
+    reason: String(r.reason ?? ""),
+    redactions: Array.isArray(evidence.redactions) ? evidence.redactions.map(String) : [],
+    policy_id: policyId,
+    trust_score: typeof r.trust_score === "number" ? Math.trunc(r.trust_score) : null,
+    latency_ms: Number(r.latency_ms) || 0,
+    stale: false,
+    source: "aurora",
+  };
 }
