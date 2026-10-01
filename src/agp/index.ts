@@ -9,6 +9,11 @@ import type { ResolvedConfig } from "../config.js";
 import type { Decision } from "../types.js";
 import { TrustModelError } from "../errors.js";
 
+/** Parity with the Python SDK's `_EDGE_TIMEOUT_SECONDS`. Edge is in-VPC; a slow Edge
+ *  should hand over to Aurora quickly instead of holding the tool call for the
+ *  client-wide 60 s timeout. */
+const EDGE_TIMEOUT_MS = 5_000;
+
 export interface DecideParams {
   /** Tool/action being gated, e.g. "send_email". */
   tool: string;
@@ -28,6 +33,12 @@ export class AgpEndpoint {
 
   /** Decide whether a tool call is allowed. Edge first, Aurora fallback, failMode last. */
   async decide(params: DecideParams): Promise<Decision> {
+    if (!params.tool) {
+      throw new TrustModelError("agp.decide(): `tool` is required", {
+        code: "validation_error",
+      });
+    }
+
     let lastEdgeError: unknown;
     if (this.cfg.edgeUrl) {
       try {
@@ -37,6 +48,7 @@ export class AgpEndpoint {
           body: edgeBody(params),
           // Edge-only installs have no API key; the key is sent when present.
           requireApiKey: false,
+          timeoutMs: EDGE_TIMEOUT_MS,
         });
         return decisionFromEdge(raw);
       } catch (err) {
@@ -48,11 +60,18 @@ export class AgpEndpoint {
     // Edge failure must not skip central policy. With no Edge configured Aurora is the
     // only path, and a missing key surfaces as MissingApiKeyError, never as an allow.
     if (this.cfg.apiKey || !this.cfg.edgeUrl) {
+      if (!params.agentId) {
+        throw new TrustModelError(
+          "agp.decide(): `agentId` is required when calling Aurora " +
+            "/api/v1/guardrails/check (Edge accepts it as optional)",
+          { code: "validation_error" },
+        );
+      }
       // Aurora's /guardrails/check has its own request and response contract; the
       // Edge body 400s there (`action_type` is required).
       const raw = await this.http.request<Record<string, unknown>>(
         "/api/v1/guardrails/check",
-        { method: "POST", body: auroraBody(params) },
+        { method: "POST", body: auroraBody(params, params.agentId) },
       );
       return decisionFromAurora(raw);
     }
@@ -108,9 +127,9 @@ function edgeBody(p: DecideParams): Record<string, unknown> {
  *  `GuardrailsCheckRequestSerializer`. `policy_name` is omitted, not defaulted, when the
  *  caller gives none: Aurora resolves an omitted name to the tenant's primary policy
  *  (TRUS-1900). */
-function auroraBody(p: DecideParams): Record<string, unknown> {
+function auroraBody(p: DecideParams, agentId: string): Record<string, unknown> {
   const body: Record<string, unknown> = {
-    agent_id: p.agentId,
+    agent_id: agentId,
     action_type: p.tool,
     action_payload: p.args ?? {},
   };

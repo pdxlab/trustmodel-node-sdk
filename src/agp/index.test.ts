@@ -101,6 +101,18 @@ describe("agp.decide() — Aurora response", () => {
   });
 });
 
+describe("agp.decide() — input validation", () => {
+  it("rejects an empty tool before any request", async () => {
+    await expect(agp().decide({ ...call, tool: "" })).rejects.toMatchObject({ code: "validation_error" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("requires agentId on the Aurora path before any request", async () => {
+    await expect(agp().decide({ ...call, agentId: undefined })).rejects.toThrow(/agentId/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("agp.decide() — Edge and failMode", () => {
   it("Edge success: Edge body shape, source=edge, Aurora not called", async () => {
     fetchMock.mockImplementation(async () => json(200, { verdict: "allow", rule_id: "r1" }));
@@ -146,5 +158,42 @@ describe("agp.decide() — Edge and failMode", () => {
   it("SECURITY: no Edge + no API key + failMode=open → MissingApiKeyError, never an allow", async () => {
     await expect(agp({ apiKey: undefined, failMode: "open" }).decide(call)).rejects.toBeInstanceOf(MissingApiKeyError);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("PERF: a hung Edge hands over to Aurora after 5 s, not the 60 s client timeout", async () => {
+    vi.useFakeTimers();
+    fetchMock
+      .mockImplementationOnce((_u: string, init: RequestInit) => new Promise((_r, reject) => {
+        init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      }))
+      .mockResolvedValueOnce(json(200, AURORA_OK));
+    const p = agp({ edgeUrl: EDGE }).decide(call);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(p).resolves.toMatchObject({ source: "aurora" });
+  });
+});
+
+describe("agp.decide() — errors", () => {
+  it("a 400 names the rejected field but never echoes request values", async () => {
+    // Some DRF validators repeat the submitted value; the message must not.
+    const body = { action_payload: ['"000-00-0000" is not a valid value.'] };
+    fetchMock.mockImplementation(async () => json(400, body));
+    const err = await agp().decide({ ...call, args: { ssn: "000-00-0000" } }).catch((e) => e);
+    expect(err).toBeInstanceOf(TrustModelError);
+    expect(err.status).toBe(400);
+    expect(err.message).toContain("action_payload");
+    expect(err.message).not.toContain("000-00-0000");
+    expect(err.detail).toEqual(body);
+  });
+
+  it("surfaces Aurora's error code (organization_required)", async () => {
+    fetchMock.mockImplementation(async () => json(400, { error: "organization_required" }));
+    await expect(agp().decide(call)).rejects.toThrow(/organization_required/);
+  });
+
+  it("does not retry a POST on 5xx — a decision is audited server-side", async () => {
+    fetchMock.mockImplementation(async () => json(500, { error: "server_error" }));
+    await expect(agp().decide(call)).rejects.toBeInstanceOf(TrustModelError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

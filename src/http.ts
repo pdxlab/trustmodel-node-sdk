@@ -14,6 +14,8 @@ export interface RequestOptions {
   absoluteUrl?: string;
   /** When true, a missing API key throws before the request. Default: true. */
   requireApiKey?: boolean;
+  /** Per-request timeout override in ms. Default: the client's `timeoutMs`. */
+  timeoutMs?: number;
 }
 
 export class HttpTransport {
@@ -43,7 +45,7 @@ export class HttpTransport {
     // Retry idempotent GETs on network error / 5xx up to maxRetries.
     for (;;) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.cfg.timeoutMs);
+      const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? this.cfg.timeoutMs);
       try {
         const res = await fetch(url, {
           method,
@@ -114,10 +116,24 @@ async function toError(res: Response): Promise<TrustModelError> {
   } catch {
     /* leave as raw text — likely an HTML error page */
   }
+  const summary = summarizeDetail(detail);
   return new TrustModelError(
-    `TrustModel API returned ${res.status} ${res.statusText}`,
+    `TrustModel API returned ${res.status} ${res.statusText}${summary ? ` (${summary})` : ""}`,
     { status: res.status, detail },
   );
+}
+
+/** Names what went wrong without echoing request values: an error code, or the
+ *  names of the rejected fields. Some server validation messages repeat the
+ *  submitted value, and error messages end up in caller logs — the full body
+ *  stays on `err.detail` for callers who choose to log it. */
+function summarizeDetail(detail: unknown): string {
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return "";
+  const d = detail as Record<string, unknown>;
+  if (typeof d.error === "string") return d.error;
+  if (typeof d.code === "string") return d.code;
+  const fields = Object.keys(d).slice(0, 10);
+  return fields.length ? `invalid fields: ${fields.join(", ")}` : "";
 }
 
 function delay(attempt: number): Promise<void> {
