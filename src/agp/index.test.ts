@@ -274,11 +274,11 @@ describe("agp.decide() — Edge-only and timeouts", () => {
     await expect(p).resolves.toMatchObject({ source: "aurora" });
   });
 
-  it("fail-open after an Edge HTTP error says so instead of 'unreachable'", async () => {
+  it("SECURITY: an Edge HTTP 401 under failMode=open is a refusal, never an allow", async () => {
     fetchMock.mockImplementation(async () => json(401, { detail: "Invalid token." }));
-    const d = await agp({ edgeUrl: EDGE, apiKey: undefined, failMode: "open" }).decide(call);
-    expect(d).toMatchObject({ verdict: "allow", rule_id: "fail_open", stale: true });
-    expect(d.reason).toContain("HTTP 401");
+    const err = await agp({ edgeUrl: EDGE, apiKey: undefined, failMode: "open" }).decide(call).catch((e) => e);
+    expect(err).toBeInstanceOf(TrustModelError);
+    expect(err).toMatchObject({ code: "edge_refused", status: 401 });
   });
 });
 
@@ -325,5 +325,49 @@ describe("error messages never carry server free text", () => {
     expect(err.status).toBe(401);
     expect(err.message).not.toContain("invalid fields");
     expect(err.message).not.toContain("Authentication credentials");
+  });
+});
+
+describe("agp.decide() — only a transport failure can fail open", () => {
+  const edgeOnly = (failMode: "open" | "closed") => agp({ edgeUrl: EDGE, apiKey: undefined, failMode });
+
+  it("SECURITY: Edge 403 carrying a deny body, failMode=open → edge_refused, not allow", async () => {
+    fetchMock.mockImplementation(async () => json(403, { verdict: "deny" }));
+    await expect(edgeOnly("open").decide(call)).rejects.toMatchObject({ code: "edge_refused", status: 403 });
+  });
+
+  it("SECURITY: Edge 500, failMode=open → edge_refused, not allow", async () => {
+    fetchMock.mockImplementation(async () => json(500, { error: "server_error" }));
+    await expect(edgeOnly("open").decide(call)).rejects.toMatchObject({ code: "edge_refused", status: 500 });
+  });
+
+  it("SECURITY: malformed Edge 200, failMode=open → edge_refused, not allow", async () => {
+    fetchMock.mockImplementation(async () => new Response("OK", { status: 200 }));
+    const err = await edgeOnly("open").decide(call).catch((e) => e);
+    expect(err).toMatchObject({ code: "edge_refused" });
+    expect(err.status).toBeUndefined();
+  });
+
+  it("Edge 403, failMode=closed → edge_refused (distinct from unreachable)", async () => {
+    fetchMock.mockImplementation(async () => json(403, {}));
+    await expect(edgeOnly("closed").decide(call)).rejects.toMatchObject({ code: "edge_refused", status: 403 });
+  });
+
+  it("a timeout is a transport failure: failMode=open still fails open", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockImplementation((_u: string, init: RequestInit) => new Promise((_r, reject) => {
+      init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+    }));
+    const p = edgeOnly("open").decide(call);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(p).resolves.toMatchObject({ verdict: "allow", rule_id: "fail_open", stale: true });
+  });
+
+  it("Edge 403 with Aurora available → Aurora decides", async () => {
+    fetchMock
+      .mockImplementationOnce(async () => json(403, {}))
+      .mockImplementationOnce(async () => json(200, AURORA_OK));
+    const d = await agp({ edgeUrl: EDGE, failMode: "open" }).decide(call);
+    expect(d).toMatchObject({ verdict: "deny", source: "aurora" });
   });
 });

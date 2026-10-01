@@ -144,8 +144,10 @@ autoInit({ apiKey, agentId, domain, frameworks?, serviceName?, environment?, bas
   trust_score, latency_ms, stale, source }`. `verdict` is always a string (Aurora:
   `allow` | `deny` | `redact`; `""` when the reply has none) — callers allow-list on
   `"allow"`. `failMode` ("closed" | "open") applies only when Edge failed **and** there
-  is no Aurora fallback; a fail-open decision carries `rule_id: "fail_open"`,
-  `stale: true` (TRUS-2167). A malformed Edge reply counts as an Edge failure.
+  is no Aurora fallback, and then only for a transport failure (network error, timeout).
+  An Edge that answered with an HTTP error or a malformed reply refused: with no Aurora
+  fallback that throws `code: "edge_refused"` in either failMode, never an allow. A
+  fail-open decision carries `rule_id: "fail_open"`, `stale: true` (TRUS-2167).
 - `agp.boundPolicy(slug)` → `GET /api/v1/guardrails/agents/{slug}/policy/`.
 - **Auth for govern:** per the epic, the guardrails/govern path uses **OAuth
   client-credentials** (token at `/o/token/`, cached + refreshed), whereas eval / score /

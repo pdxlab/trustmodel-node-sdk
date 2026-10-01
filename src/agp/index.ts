@@ -1,8 +1,9 @@
 /** AGP / governance — guardrail decisions + bound policy + fleet TrustScore.
  *
  * `decide()` routes to the Edge sidecar first (low-latency, in-VPC) and falls back to
- * Aurora. `failMode` applies only when Edge failed AND there is no Aurora fallback —
- * parity with the Python `guardrails.decide()`. */
+ * Aurora. `failMode` applies only when Edge could not be reached AND there is no Aurora
+ * fallback. An Edge that answered — HTTP error or malformed reply — refused; that never
+ * becomes an allow, in either failMode (same rule as the MCP server's guardrails tool). */
 
 import type { HttpTransport } from "../http.js";
 import type { ResolvedConfig } from "../config.js";
@@ -88,12 +89,23 @@ export class AgpEndpoint {
       return decisionFromAurora(raw);
     }
 
-    // Edge failed and there is no Aurora fallback: only now does failMode decide.
+    // Edge failed and there is no Aurora fallback. An Edge that answered (an HTTP error,
+    // e.g. 401 for a revoked key, or a malformed reply) is a refusal, not an outage:
+    // fail-open would silently disable the guardrail, so it always blocks.
+    if (!isTransportFailure(lastEdgeError)) {
+      const status = lastEdgeError instanceof TrustModelError ? lastEdgeError.status : undefined;
+      throw new TrustModelError(
+        `Edge refused the decision${status ? ` (HTTP ${status})` : " (malformed reply)"} and ` +
+          "no Aurora fallback is configured",
+        { code: "edge_refused", status, detail: lastEdgeError },
+      );
+    }
+    // Only a genuine transport failure (network error, timeout) reaches failMode.
     if (this.cfg.failMode === "open") {
       return {
         verdict: "allow",
         rule_id: "fail_open",
-        reason: `${edgeFailure(lastEdgeError)} and failMode=open`,
+        reason: "Edge unreachable and failMode=open",
         source: "edge",
         stale: true,
       };
@@ -177,10 +189,11 @@ function decisionFromEdge(raw: unknown): Decision {
   };
 }
 
-function edgeFailure(err: unknown): string {
-  return err instanceof TrustModelError && err.status
-    ? `Edge returned HTTP ${err.status}`
-    : "Edge unreachable";
+/** HttpTransport wraps every fetch failure — DNS, refused connection, TLS, timeout
+ *  abort — as `network_error`, with no HTTP status. Anything else came from an Edge
+ *  that answered. */
+function isTransportFailure(err: unknown): boolean {
+  return err instanceof TrustModelError && err.code === "network_error";
 }
 
 /** Aurora answers `{decision, policy_id, reason, trust_score, evidence, latency_ms}`;

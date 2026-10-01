@@ -27,6 +27,12 @@ Intended release: **0.4.0** (behaviour changes below).
   `deny`.** Before, every call returned allow without contacting Edge.
 - **`failMode: "open"` with an API key** returns Aurora's decision during an Edge outage,
   which may be `deny`, instead of a blanket allow.
+- **`failMode: "open"` fails open only on a transport failure** (network error,
+  timeout). When Edge *answers* with an HTTP error (for example 401 for a revoked key, or
+  5xx) or a malformed reply, and there is no Aurora fallback, `decide()` throws
+  `TrustModelError` with `code: "edge_refused"` and the HTTP `status`, in either failMode.
+  Before, any Edge error under `"open"` returned allow, so a revoked Edge credential
+  silently disabled the guardrail.
 - A fail-open decision is `{ verdict: "allow", rule_id: "fail_open", stale: true }`; the
   `reason: "edge_unreachable_fail_open"` string is gone. Match on `rule_id`.
 - `decide()` throws `TrustModelError` with `code: "validation_error"` (and no `status`)
