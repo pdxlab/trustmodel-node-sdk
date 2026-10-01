@@ -48,12 +48,16 @@ const agentRun = await tm.agentic.evaluate({
   governedAgent: "my-agent",   // binds the score to the AGP agent
 });
 
-// Governance — gate a tool call
+// Governance — gate a tool call. Allow-list the verdict: anything other than
+// "allow" (including "") means do not run the tool.
 const decision = await tm.agp.decide({
   tool: "send_email",
-  args: { to: "ceo@acme.com" },
-  agentId: "my-agent",
+  args: { to: "user@example.com" },
+  agentId: "my-agent",   // required whenever the decision comes from Aurora
 });
+if (decision.verdict !== "allow") {
+  throw new Error(`blocked by policy: ${decision.rule_id} — ${decision.reason}`);
+}
 ```
 
 ## Telemetry (OTel) — SKU2

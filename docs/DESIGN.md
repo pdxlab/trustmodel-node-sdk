@@ -135,10 +135,17 @@ autoInit({ apiKey, agentId, domain, frameworks?, serviceName?, environment?, bas
   edge exporter. Decide in slice 3.
 
 ### 3.3 AGP / governance (`tm.agp` / `tm.guardrails`)
-- `guardrails.decide({ tool, args, subject?, agentId?, policyName? })` → **Edge first**
-  (`POST {edgeUrl}/v1/decide`), fallback **Aurora** (`POST /api/v1/guardrails/check`);
-  returns a normalized `Decision { verdict, ruleId, reason, redactions, ... }`. Honors
-  `failMode` ("closed" | "open") when the Edge is unreachable.
+- `agp.decide({ tool, args, subject?, agentId?, policyName? })` → **Edge first**
+  (`POST {edgeUrl}/v1/decide`, timeout min(5 s, `timeoutMs`)), then **Aurora**
+  (`POST /api/v1/guardrails/check`) whenever an API key is configured. The two use
+  different request bodies: Aurora takes `action_type` / `action_payload` / `subject_id`
+  and requires `agentId`; `policy_name` is sent only when given (TRUS-1900).
+  Returns a normalized `Decision { verdict, rule_id, reason, redactions, policy_id,
+  trust_score, latency_ms, stale, source }`. `verdict` is always a string (Aurora:
+  `allow` | `deny` | `redact`; `""` when the reply has none) — callers allow-list on
+  `"allow"`. `failMode` ("closed" | "open") applies only when Edge failed **and** there
+  is no Aurora fallback; a fail-open decision carries `rule_id: "fail_open"`,
+  `stale: true` (TRUS-2167). A malformed Edge reply counts as an Edge failure.
 - `agp.boundPolicy(slug)` → `GET /api/v1/guardrails/agents/{slug}/policy/`.
 - **Auth for govern:** per the epic, the guardrails/govern path uses **OAuth
   client-credentials** (token at `/o/token/`, cached + refreshed), whereas eval / score /
