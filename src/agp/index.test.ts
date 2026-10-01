@@ -197,3 +197,133 @@ describe("agp.decide() — errors", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("agp.decide() — malformed replies never become an allow", () => {
+  it("SECURITY: Edge verdict [\"allow\"] (an array) is not an allow", async () => {
+    fetchMock.mockImplementation(async () => json(200, { verdict: ["allow"] }));
+    const d = await agp({ edgeUrl: EDGE }).decide(call);
+    expect(d.verdict).toBe("");
+    expect(d.source).toBe("edge");
+  });
+
+  it("SECURITY: Aurora decision [\"allow\"] (an array) is not an allow", async () => {
+    fetchMock.mockImplementation(async () => json(200, { ...AURORA_OK, decision: ["allow"] }));
+    const d = await agp().decide(call);
+    expect(d.verdict).toBe("");
+  });
+
+  it("normalized Edge fields win over the same keys in the Edge body", async () => {
+    fetchMock.mockImplementation(async () =>
+      json(200, { verdict: "deny", source: "aurora", redactions: [1, "ssn"], extra: "kept" }),
+    );
+    const d = await agp({ edgeUrl: EDGE }).decide(call);
+    expect(d).toMatchObject({ verdict: "deny", source: "edge", redactions: ["1", "ssn"], extra: "kept" });
+  });
+
+  it("a non-object Edge 200 falls back to Aurora", async () => {
+    fetchMock
+      .mockImplementationOnce(async () => new Response("OK", { status: 200 }))
+      .mockImplementationOnce(async () => json(200, AURORA_OK));
+    const d = await agp({ edgeUrl: EDGE }).decide(call);
+    expect(sentUrl(1)).toBe(`${BASE}/api/v1/guardrails/check`);
+    expect(d).toMatchObject({ verdict: "deny", source: "aurora" });
+  });
+
+  it("a blank policy_id from Aurora becomes null", async () => {
+    fetchMock.mockImplementation(async () => json(200, { ...AURORA_OK, policy_id: "  " }));
+    const d = await agp().decide(call);
+    expect(d.policy_id).toBeNull();
+  });
+});
+
+describe("agp.decide() — Edge-only and timeouts", () => {
+  it("Edge-only client without agentId still reaches Edge (agentId is Aurora-only)", async () => {
+    fetchMock.mockImplementation(async () => json(200, { verdict: "allow" }));
+    const d = await agp({ edgeUrl: EDGE, apiKey: undefined }).decide({ tool: "x", args: {} });
+    expect(sentUrl()).toBe(`${EDGE}/v1/decide`);
+    expect(d.source).toBe("edge");
+  });
+
+  it("PERF: an Edge answer at 4.9 s is used, not discarded", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockImplementationOnce(
+      (_u: string, init: RequestInit) =>
+        new Promise((resolve, reject) => {
+          const t = setTimeout(() => resolve(json(200, { verdict: "deny", rule_id: "slow" })), 4_900);
+          init.signal!.addEventListener("abort", () => {
+            clearTimeout(t);
+            reject(new DOMException("aborted", "AbortError"));
+          });
+        }),
+    );
+    const p = agp({ edgeUrl: EDGE }).decide(call);
+    await vi.advanceTimersByTimeAsync(4_900);
+    await expect(p).resolves.toMatchObject({ verdict: "deny", rule_id: "slow", source: "edge" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("PERF: the Edge timeout never exceeds the client's own timeoutMs", async () => {
+    vi.useFakeTimers();
+    fetchMock
+      .mockImplementationOnce((_u: string, init: RequestInit) => new Promise((_r, reject) => {
+        init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      }))
+      .mockImplementationOnce(async () => json(200, AURORA_OK));
+    const p = agp({ edgeUrl: EDGE, timeoutMs: 1_000 }).decide(call);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(p).resolves.toMatchObject({ source: "aurora" });
+  });
+
+  it("fail-open after an Edge HTTP error says so instead of 'unreachable'", async () => {
+    fetchMock.mockImplementation(async () => json(401, { detail: "Invalid token." }));
+    const d = await agp({ edgeUrl: EDGE, apiKey: undefined, failMode: "open" }).decide(call);
+    expect(d).toMatchObject({ verdict: "allow", rule_id: "fail_open", stale: true });
+    expect(d.reason).toContain("HTTP 401");
+  });
+});
+
+describe("agp.decide() — more input validation", () => {
+  it("rejects a whitespace-only tool before any request", async () => {
+    await expect(agp().decide({ ...call, tool: "   " })).rejects.toMatchObject({ code: "validation_error" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects an empty policyName before any request", async () => {
+    await expect(agp().decide({ ...call, policyName: "" })).rejects.toMatchObject({ code: "validation_error" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("does not send null policyName or subject", async () => {
+    fetchMock.mockImplementation(async () => json(200, AURORA_OK));
+    await agp().decide({ ...call, policyName: null as unknown as string, subject: null as unknown as string });
+    expect(sentBody()).not.toHaveProperty("policy_name");
+    expect(sentBody()).not.toHaveProperty("subject_id");
+  });
+});
+
+describe("error messages never carry server free text", () => {
+  it("PHI: a long or multi-line `error` string is not copied into the message", async () => {
+    const body = { error: "Policy '000-00-0000' not found\nINJECTED level=info " + "x".repeat(5000) };
+    fetchMock.mockImplementation(async () => json(400, body));
+    const err = await agp().decide(call).catch((e) => e);
+    expect(err.message).not.toContain("000-00-0000");
+    expect(err.message).not.toContain("\n");
+    expect(err.message.length).toBeLessThan(200);
+    expect(err.detail).toEqual(body);
+  });
+
+  it("surfaces an identifier-shaped `code`", async () => {
+    fetchMock.mockImplementation(async () => json(429, { code: "throttled" }));
+    await expect(agp().decide(call)).rejects.toThrow(/\(throttled\)/);
+  });
+
+  it("a DRF {detail} body is not reported as an invalid field", async () => {
+    fetchMock.mockImplementation(async () =>
+      json(401, { detail: "Authentication credentials were not provided." }),
+    );
+    const err = await agp().decide(call).catch((e) => e);
+    expect(err.status).toBe(401);
+    expect(err.message).not.toContain("invalid fields");
+    expect(err.message).not.toContain("Authentication credentials");
+  });
+});

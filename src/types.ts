@@ -32,7 +32,7 @@ export interface Decision {
   policy_id?: string | null;
   trust_score?: number | null;
   latency_ms?: number;
-  /** True only on a synthesized fail-open decision. */
+  /** True only on a synthesized fail-open decision (`rule_id: "fail_open"`). */
   stale?: boolean;
   /** Which transport produced the decision. */
   source?: "edge" | "aurora";

@@ -123,6 +123,14 @@ async function toError(res: Response): Promise<TrustModelError> {
   );
 }
 
+/** An identifier-shaped token: an error code or a field name. Anything else (free
+ *  text, long strings, newlines) may carry a request value or forge a log line. */
+const SAFE_TOKEN = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
+
+/** DRF's generic keys — "detail" on 401/403/404/429, "non_field_errors" on
+ *  cross-field validation — are not field names. */
+const NOT_FIELDS = new Set(["detail", "non_field_errors"]);
+
 /** Names what went wrong without echoing request values: an error code, or the
  *  names of the rejected fields. Some server validation messages repeat the
  *  submitted value, and error messages end up in caller logs — the full body
@@ -130,9 +138,13 @@ async function toError(res: Response): Promise<TrustModelError> {
 function summarizeDetail(detail: unknown): string {
   if (!detail || typeof detail !== "object" || Array.isArray(detail)) return "";
   const d = detail as Record<string, unknown>;
-  if (typeof d.error === "string") return d.error;
-  if (typeof d.code === "string") return d.code;
-  const fields = Object.keys(d).slice(0, 10);
+  for (const key of ["error", "code"]) {
+    const v = d[key];
+    if (typeof v === "string" && SAFE_TOKEN.test(v)) return v;
+  }
+  const fields = Object.keys(d)
+    .filter((k) => !NOT_FIELDS.has(k) && k !== "error" && k !== "code" && SAFE_TOKEN.test(k))
+    .slice(0, 10);
   return fields.length ? `invalid fields: ${fields.join(", ")}` : "";
 }
 

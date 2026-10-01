@@ -33,10 +33,19 @@ export class AgpEndpoint {
 
   /** Decide whether a tool call is allowed. Edge first, Aurora fallback, failMode last. */
   async decide(params: DecideParams): Promise<Decision> {
-    if (!params.tool) {
+    if (typeof params.tool !== "string" || !params.tool.trim()) {
       throw new TrustModelError("agp.decide(): `tool` is required", {
         code: "validation_error",
       });
+    }
+    if (
+      params.policyName != null &&
+      (typeof params.policyName !== "string" || !params.policyName.trim())
+    ) {
+      throw new TrustModelError(
+        "agp.decide(): `policyName` must be a non-empty string when given",
+        { code: "validation_error" },
+      );
     }
 
     let lastEdgeError: unknown;
@@ -48,7 +57,7 @@ export class AgpEndpoint {
           body: edgeBody(params),
           // Edge-only installs have no API key; the key is sent when present.
           requireApiKey: false,
-          timeoutMs: EDGE_TIMEOUT_MS,
+          timeoutMs: Math.min(EDGE_TIMEOUT_MS, this.cfg.timeoutMs),
         });
         return decisionFromEdge(raw);
       } catch (err) {
@@ -59,7 +68,10 @@ export class AgpEndpoint {
     // TRUS-2167: Aurora is the fallback whenever there is a key to call it with — an
     // Edge failure must not skip central policy. With no Edge configured Aurora is the
     // only path, and a missing key surfaces as MissingApiKeyError, never as an allow.
-    if (this.cfg.apiKey || !this.cfg.edgeUrl) {
+    // The only Aurora credential this SDK has is the API key. If another auth method is
+    // added, it must count here too, or its clients would skip Aurora and fail open.
+    const auroraAvailable = Boolean(this.cfg.apiKey) || !this.cfg.edgeUrl;
+    if (auroraAvailable) {
       if (!params.agentId) {
         throw new TrustModelError(
           "agp.decide(): `agentId` is required when calling Aurora " +
@@ -81,7 +93,7 @@ export class AgpEndpoint {
       return {
         verdict: "allow",
         rule_id: "fail_open",
-        reason: "Edge unreachable and failMode=open",
+        reason: `${edgeFailure(lastEdgeError)} and failMode=open`,
         source: "edge",
         stale: true,
       };
@@ -133,28 +145,53 @@ function auroraBody(p: DecideParams, agentId: string): Record<string, unknown> {
     action_type: p.tool,
     action_payload: p.args ?? {},
   };
-  if (p.policyName !== undefined) body.policy_name = p.policyName;
-  if (p.subject !== undefined) body.subject_id = p.subject;
+  if (p.policyName != null) body.policy_name = p.policyName;
+  if (p.subject != null) body.subject_id = p.subject;
   return body;
 }
 
-function decisionFromEdge(raw: Record<string, unknown> | null): Decision {
-  const r = raw ?? {};
-  return { ...r, verdict: String(r.verdict ?? ""), source: "edge" };
+/** Only a string can be a verdict. String(["allow"]) is "allow", so coercing a
+ *  malformed array (or anything else) would manufacture an allow. */
+function verdictOf(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+/** Thrown inside the Edge try block, so a malformed Edge reply falls back to Aurora
+ *  like any other Edge failure instead of becoming an unusable decision. */
+function decisionFromEdge(raw: unknown): Decision {
+  if (!isPlainObject(raw)) {
+    throw new TrustModelError("Edge returned a non-object decision", {
+      code: "edge_malformed_response",
+    });
+  }
+  // Spread first: the normalized fields must win over anything Edge sends.
+  return {
+    ...raw,
+    verdict: verdictOf(raw.verdict),
+    redactions: Array.isArray(raw.redactions) ? raw.redactions.map(String) : [],
+    source: "edge",
+  };
+}
+
+function edgeFailure(err: unknown): string {
+  return err instanceof TrustModelError && err.status
+    ? `Edge returned HTTP ${err.status}`
+    : "Edge unreachable";
 }
 
 /** Aurora answers `{decision, policy_id, reason, trust_score, evidence, latency_ms}`;
  *  `rule_id` and `redactions` live under `evidence`. A missing `decision` becomes "",
  *  never "allow". */
-function decisionFromAurora(raw: Record<string, unknown> | null): Decision {
-  const r = raw ?? {};
-  const evidence =
-    r.evidence && typeof r.evidence === "object" && !Array.isArray(r.evidence)
-      ? (r.evidence as Record<string, unknown>)
-      : {};
+function decisionFromAurora(raw: unknown): Decision {
+  const r = isPlainObject(raw) ? raw : {};
+  const evidence = isPlainObject(r.evidence) ? r.evidence : {};
   const policyId = typeof r.policy_id === "string" && r.policy_id.trim() ? r.policy_id : null;
   return {
-    verdict: String(r.decision ?? ""),
+    verdict: verdictOf(r.decision),
     rule_id: String(evidence.rule_id ?? ""),
     reason: String(r.reason ?? ""),
     redactions: Array.isArray(evidence.redactions) ? evidence.redactions.map(String) : [],
