@@ -110,4 +110,41 @@ describe("agp.decide() — Edge and failMode", () => {
     expect(sentBody()).toMatchObject({ tool: "email.send", args: { to: "synthetic@example.invalid" }, subject: "synthetic-user-1" });
     expect(d).toMatchObject({ verdict: "allow", rule_id: "r1", source: "edge" });
   });
+
+  it("Edge-only client (no API key) still reaches Edge", async () => {
+    fetchMock.mockImplementation(async () => json(200, { verdict: "allow" }));
+    const d = await agp({ edgeUrl: EDGE, apiKey: undefined }).decide(call);
+    expect(sentUrl()).toBe(`${EDGE}/v1/decide`);
+    expect(d.source).toBe("edge");
+  });
+
+  it("SECURITY: Edge down + failMode=open + Aurora available → Aurora decides, not a blanket allow", async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError("fetch failed")).mockResolvedValueOnce(json(200, AURORA_OK));
+    const d = await agp({ edgeUrl: EDGE, failMode: "open" }).decide(call);
+    expect(sentUrl(1)).toBe(`${BASE}/api/v1/guardrails/check`);
+    expect(d).toMatchObject({ verdict: "deny", source: "aurora" });
+  });
+
+  it("Edge down + failMode=closed + Aurora available → Aurora decides", async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError("fetch failed")).mockResolvedValueOnce(json(200, AURORA_OK));
+    const d = await agp({ edgeUrl: EDGE, failMode: "closed" }).decide(call);
+    expect(d.source).toBe("aurora");
+  });
+
+  it("Edge down + no Aurora + failMode=open → stale allow, labelled fail_open", async () => {
+    fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+    const d = await agp({ edgeUrl: EDGE, apiKey: undefined, failMode: "open" }).decide(call);
+    expect(d).toMatchObject({ verdict: "allow", rule_id: "fail_open", stale: true, source: "edge" });
+  });
+
+  it("Edge down + no Aurora + failMode=closed → throws edge_unreachable", async () => {
+    fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+    await expect(agp({ edgeUrl: EDGE, apiKey: undefined, failMode: "closed" }).decide(call))
+      .rejects.toMatchObject({ code: "edge_unreachable" });
+  });
+
+  it("SECURITY: no Edge + no API key + failMode=open → MissingApiKeyError, never an allow", async () => {
+    await expect(agp({ apiKey: undefined, failMode: "open" }).decide(call)).rejects.toBeInstanceOf(MissingApiKeyError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });

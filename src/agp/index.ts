@@ -1,8 +1,8 @@
 /** AGP / governance — guardrail decisions + bound policy + fleet TrustScore.
  *
  * `decide()` routes to the Edge sidecar first (low-latency, in-VPC) and falls back to
- * Aurora; honors `failMode` when the Edge is unreachable — parity with the Python
- * `guardrails` endpoint. */
+ * Aurora. `failMode` applies only when Edge failed AND there is no Aurora fallback —
+ * parity with the Python `guardrails.decide()`. */
 
 import type { HttpTransport } from "../http.js";
 import type { ResolvedConfig } from "../config.js";
@@ -26,33 +26,51 @@ export class AgpEndpoint {
     private readonly cfg: ResolvedConfig,
   ) {}
 
-  /** Decide whether a tool call is allowed. Edge first, Aurora fallback, failMode on error. */
+  /** Decide whether a tool call is allowed. Edge first, Aurora fallback, failMode last. */
   async decide(params: DecideParams): Promise<Decision> {
+    let lastEdgeError: unknown;
     if (this.cfg.edgeUrl) {
       try {
         const raw = await this.http.request<Record<string, unknown>>("/v1/decide", {
           method: "POST",
           absoluteUrl: `${this.cfg.edgeUrl}/v1/decide`,
           body: edgeBody(params),
+          // Edge-only installs have no API key; the key is sent when present.
+          requireApiKey: false,
         });
         return decisionFromEdge(raw);
       } catch (err) {
-        // Edge unreachable → honor failMode rather than hard-failing the caller.
-        if (this.cfg.failMode === "open") {
-          return { verdict: "allow", reason: "edge_unreachable_fail_open" };
-        }
-        // fail closed → fall through to Aurora; if that also fails, surface it.
-        void (err as TrustModelError);
+        lastEdgeError = err;
       }
     }
 
-    // Aurora's /guardrails/check has its own request and response contract; the
-    // Edge body 400s there (`action_type` is required).
-    const raw = await this.http.request<Record<string, unknown>>(
-      "/api/v1/guardrails/check",
-      { method: "POST", body: auroraBody(params) },
+    // TRUS-2167: Aurora is the fallback whenever there is a key to call it with — an
+    // Edge failure must not skip central policy. With no Edge configured Aurora is the
+    // only path, and a missing key surfaces as MissingApiKeyError, never as an allow.
+    if (this.cfg.apiKey || !this.cfg.edgeUrl) {
+      // Aurora's /guardrails/check has its own request and response contract; the
+      // Edge body 400s there (`action_type` is required).
+      const raw = await this.http.request<Record<string, unknown>>(
+        "/api/v1/guardrails/check",
+        { method: "POST", body: auroraBody(params) },
+      );
+      return decisionFromAurora(raw);
+    }
+
+    // Edge failed and there is no Aurora fallback: only now does failMode decide.
+    if (this.cfg.failMode === "open") {
+      return {
+        verdict: "allow",
+        rule_id: "fail_open",
+        reason: "Edge unreachable and failMode=open",
+        source: "edge",
+        stale: true,
+      };
+    }
+    throw new TrustModelError(
+      "Edge unreachable and no Aurora fallback configured (failMode=closed)",
+      { code: "edge_unreachable", detail: lastEdgeError },
     );
-    return decisionFromAurora(raw);
   }
 
   /** The policy envelope bound to a governed agent. */
