@@ -82,6 +82,10 @@ describe("agp.decide() — Aurora response", () => {
     const d = await agp().decide(call);
     expect(d).toEqual({
       verdict: "deny",
+      policy_action: "deny",
+      enforcement_mode: "enforce",
+      would_be_decision: null,
+      evidence: { rule_id: "no-external-email", redactions: ["email"] },
       rule_id: "no-external-email",
       reason: "Matched rule 'no-external-email'",
       redactions: ["email"],
@@ -369,5 +373,119 @@ describe("agp.decide() — only a transport failure can fail open", () => {
       .mockImplementationOnce(async () => json(200, AURORA_OK));
     const d = await agp({ edgeUrl: EDGE, failMode: "open" }).decide(call);
     expect(d).toMatchObject({ verdict: "deny", source: "aurora" });
+  });
+});
+
+// PR #1 review (Jayesh, 7 Oct): failures before any I/O must never become a fail-open allow.
+describe("agp.decide() — a request that cannot be built never fails open", () => {
+  const edgeOnlyOpen = (o: TrustModelClientOptions = {}) =>
+    agp({ edgeUrl: EDGE, apiKey: undefined, failMode: "open", ...o });
+
+  it("SECURITY: BigInt args (e.g. a pg int8), Edge-only, failMode=open → request_error, Edge not contacted", async () => {
+    const err = await edgeOnlyOpen().decide({ ...call, args: { id: 9007199254740993n } }).catch((e) => e);
+    expect(err).toBeInstanceOf(TrustModelError);
+    expect(err.code).toBe("request_error");
+    expect(err.message).toContain("not JSON-serializable");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("SECURITY: circular args, Edge-only, failMode=open → request_error, never allow", async () => {
+    const args: Record<string, unknown> = { a: 1 };
+    args.self = args;
+    await expect(edgeOnlyOpen().decide({ ...call, args })).rejects.toMatchObject({ code: "request_error" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("SECURITY: a header value with a newline, Edge-only, failMode=open → request_error; value not echoed", async () => {
+    const err = await edgeOnlyOpen({ organizationId: "org\nsynthetic-1" }).decide(call).catch((e) => e);
+    expect(err.code).toBe("request_error");
+    expect(err.message).not.toContain("synthetic-1");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("with Edge and an API key, an unbuildable request does not fall back to Aurora either", async () => {
+    await expect(agp({ edgeUrl: EDGE, failMode: "open" }).decide({ ...call, args: { n: 1n } }))
+      .rejects.toMatchObject({ code: "request_error" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("a non-http(s) base URL is request_error before any I/O", async () => {
+    await expect(agp({ baseUrl: "ftp://aurora.test" }).decide(call)).rejects.toMatchObject({ code: "request_error" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("Aurora path: an unbuildable request is request_error, not a retryable network_error", async () => {
+    const err = await agp().decide({ ...call, args: { n: 1n } }).catch((e) => e);
+    expect(err.code).toBe("request_error");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("edgeUrl is validated where it is configured", () => {
+  it("SECURITY: an edgeUrl without a scheme is a config_error at construction, never an allow", () => {
+    expect(() => agp({ edgeUrl: "127.0.0.1:18555", apiKey: undefined, failMode: "open" }))
+      .toThrowError(expect.objectContaining({ code: "config_error" }));
+  });
+
+  it("rejects a non-http(s) scheme, and the message does not echo the URL", () => {
+    let err: unknown;
+    try { agp({ edgeUrl: "ftp://user:secret@edge.test" }); } catch (e) { err = e; }
+    expect(err).toMatchObject({ code: "config_error" });
+    expect((err as Error).message).not.toContain("secret");
+  });
+
+  it("validates TRUSTMODEL_EDGE_URL from the environment too", () => {
+    process.env.TRUSTMODEL_EDGE_URL = "edge.internal:8787";
+    expect(() => agp()).toThrowError(expect.objectContaining({ code: "config_error" }));
+  });
+
+  it("an empty edgeUrl still means no Edge", async () => {
+    fetchMock.mockImplementation(async () => json(200, AURORA_OK));
+    await agp({ edgeUrl: "  " }).decide(call);
+    expect(sentUrl()).toBe(`${BASE}/api/v1/guardrails/check`);
+  });
+});
+
+describe("agp.decide() — monitor mode and audit are visible to the caller (TRUS-1903, TRUS-2158)", () => {
+  it("monitor mode: verdict stays the applied allow; enforcement_mode and would_be_decision are surfaced", async () => {
+    fetchMock.mockImplementation(async () => json(200, {
+      ...AURORA_OK,
+      decision: "allow",
+      policy_action: "allow",
+      evidence: { rule_id: "deny-default", enforcement_mode: "monitor", would_be_decision: "deny" },
+    }));
+    const d = await agp().decide(call);
+    expect(d).toMatchObject({ verdict: "allow", enforcement_mode: "monitor", would_be_decision: "deny", rule_id: "deny-default" });
+  });
+
+  it("an audited permit carries policy_action=audit and verdict=allow", async () => {
+    fetchMock.mockImplementation(async () => json(200, {
+      ...AURORA_OK, decision: "allow", policy_action: "audit", evidence: { rule_id: "log-it", rails_action: "audit" },
+    }));
+    expect(await agp().decide(call)).toMatchObject({ verdict: "allow", policy_action: "audit" });
+  });
+
+  it("an older Aurora with no policy_action: it defaults to the verdict", async () => {
+    fetchMock.mockImplementation(async () => json(200, AURORA_OK));
+    expect(await agp().decide(call)).toMatchObject({ verdict: "deny", policy_action: "deny", enforcement_mode: "enforce" });
+  });
+
+  it("Edge: policy_action passes through, and defaults to the verdict", async () => {
+    fetchMock.mockImplementationOnce(async () => json(200, { verdict: "allow", policy_action: "audit" }));
+    expect(await agp({ edgeUrl: EDGE }).decide(call)).toMatchObject({ verdict: "allow", policy_action: "audit", source: "edge" });
+    fetchMock.mockImplementationOnce(async () => json(200, { verdict: "deny" }));
+    expect(await agp({ edgeUrl: EDGE }).decide(call)).toMatchObject({ verdict: "deny", policy_action: "deny" });
+  });
+});
+
+describe("agp.decide() — review nits", () => {
+  it("rejects a whitespace-only agentId on the Aurora path before any request", async () => {
+    await expect(agp().decide({ ...call, agentId: "   " })).rejects.toMatchObject({ code: "validation_error" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("Aurora down (key, no Edge, failMode=open) throws network_error — Node does not fail open on Aurora (documented divergence from Python 3.9.0)", async () => {
+    fetchMock.mockImplementation(async () => { throw new TypeError("fetch failed"); });
+    await expect(agp({ failMode: "open", maxRetries: 0 }).decide(call)).rejects.toMatchObject({ code: "network_error" });
   });
 });

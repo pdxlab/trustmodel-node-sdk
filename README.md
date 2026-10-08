@@ -58,6 +58,9 @@ const decision = await tm.agp.decide({
 if (decision.verdict !== "allow") {
   throw new Error(`blocked by policy: ${decision.rule_id} — ${decision.reason}`);
 }
+// Enforce on `verdict` only. For reporting, `policy_action` is "audit" for an audited
+// permit, and `enforcement_mode: "monitor"` means the org is onboarding in monitor
+// mode: the call was allowed, and `would_be_decision` is what the policy would enforce.
 ```
 
 ## Telemetry (OTel) — SKU2

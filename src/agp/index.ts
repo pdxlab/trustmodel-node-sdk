@@ -62,6 +62,9 @@ export class AgpEndpoint {
         });
         return decisionFromEdge(raw);
       } catch (err) {
+        // A request that could not be built (unserializable args, bad header) is the
+        // caller's bug, identical on every path: surface it, never fall back or fail open.
+        if (err instanceof TrustModelError && err.code === "request_error") throw err;
         lastEdgeError = err;
       }
     }
@@ -73,7 +76,7 @@ export class AgpEndpoint {
     // added, it must count here too, or its clients would skip Aurora and fail open.
     const auroraAvailable = Boolean(this.cfg.apiKey) || !this.cfg.edgeUrl;
     if (auroraAvailable) {
-      if (!params.agentId) {
+      if (typeof params.agentId !== "string" || !params.agentId.trim()) {
         throw new TrustModelError(
           "agp.decide(): `agentId` is required when calling Aurora " +
             "/api/v1/guardrails/check (Edge accepts it as optional)",
@@ -181,30 +184,48 @@ function decisionFromEdge(raw: unknown): Decision {
     });
   }
   // Spread first: the normalized fields must win over anything Edge sends.
+  const verdict = verdictOf(raw.verdict);
   return {
     ...raw,
-    verdict: verdictOf(raw.verdict),
+    verdict,
+    policy_action: policyActionOf(raw.policy_action, verdict),
     redactions: Array.isArray(raw.redactions) ? raw.redactions.map(String) : [],
     source: "edge",
   };
 }
 
 /** HttpTransport wraps every fetch failure — DNS, refused connection, TLS, timeout
- *  abort — as `network_error`, with no HTTP status. Anything else came from an Edge
- *  that answered. */
+ *  abort — as `network_error`, with no HTTP status. Failures before any I/O are
+ *  `request_error` and never reach here. Anything else came from an Edge that answered. */
 function isTransportFailure(err: unknown): boolean {
   return err instanceof TrustModelError && err.code === "network_error";
 }
 
-/** Aurora answers `{decision, policy_id, reason, trust_score, evidence, latency_ms}`;
- *  `rule_id` and `redactions` live under `evidence`. A missing `decision` becomes "",
- *  never "allow". */
+/** The governance action the matched rule asked for (TRUS-2158): `audit` for an
+ *  audited permit, otherwise the verdict. Enforce on `verdict`, never on this. */
+function policyActionOf(v: unknown, verdict: string): string {
+  return typeof v === "string" && v ? v : verdict;
+}
+
+/** Aurora answers `{decision, policy_action, policy_id, reason, trust_score, evidence,
+ *  latency_ms}`; `rule_id` and `redactions` live under `evidence`. A missing `decision`
+ *  becomes "", never "allow".
+ *
+ *  Monitor mode (aurora-gateway #838, TRUS-1903): `decision` is the verdict actually
+ *  applied (allow) and the policy's real verdict is `evidence.would_be_decision`. Both
+ *  are surfaced so a monitor-mode allow is distinguishable from an enforced one. */
 function decisionFromAurora(raw: unknown): Decision {
   const r = isPlainObject(raw) ? raw : {};
   const evidence = isPlainObject(r.evidence) ? r.evidence : {};
   const policyId = typeof r.policy_id === "string" && r.policy_id.trim() ? r.policy_id : null;
+  const verdict = verdictOf(r.decision);
   return {
-    verdict: verdictOf(r.decision),
+    verdict,
+    policy_action: policyActionOf(r.policy_action, verdict),
+    enforcement_mode: typeof evidence.enforcement_mode === "string" ? evidence.enforcement_mode : "enforce",
+    would_be_decision:
+      typeof evidence.would_be_decision === "string" ? evidence.would_be_decision : null,
+    evidence,
     rule_id: String(evidence.rule_id ?? ""),
     reason: String(r.reason ?? ""),
     redactions: Array.isArray(evidence.redactions) ? evidence.redactions.map(String) : [],

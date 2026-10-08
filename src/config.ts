@@ -1,5 +1,7 @@
 /** Client configuration + per-environment base URLs (parity with the Python SDK). */
 
+import { TrustModelError } from "./errors.js";
+
 export type Environment = "production" | "qa" | "local";
 
 export type FailMode = "closed" | "open";
@@ -58,11 +60,35 @@ export function resolveConfig(opts: TrustModelClientOptions = {}): ResolvedConfi
     apiKey: opts.apiKey ?? process.env.TRUSTMODEL_API_KEY,
     baseUrl,
     organizationId: opts.organizationId ?? process.env.TRUSTMODEL_ORGANIZATION_ID,
-    edgeUrl: (opts.edgeUrl ?? process.env.TRUSTMODEL_EDGE_URL)?.replace(/\/+$/, ""),
+    edgeUrl: resolveEdgeUrl(opts.edgeUrl ?? process.env.TRUSTMODEL_EDGE_URL),
     timeoutMs: opts.timeoutMs ?? 60_000,
     maxRetries: opts.maxRetries ?? 3,
     failMode: opts.failMode ?? "closed",
     userAgent:
       opts.userAgent ?? `trustmodel-node-sdk/${SDK_VERSION} (+https://trustmodel.ai)`,
   };
+}
+
+/** An Edge URL that cannot be requested (no scheme, a typo) used to fail every call
+ *  before any I/O, and under failMode "open" each failure became an allow — one typo
+ *  disabled the guardrail for a whole deployment. Reject it where it is configured.
+ *  An empty string means "no Edge", as before. The message omits the value, which can
+ *  carry credentials in its userinfo. */
+function resolveEdgeUrl(raw: string | undefined): string | undefined {
+  const trimmed = raw?.trim().replace(/\/+$/, "");
+  if (!trimmed) return undefined;
+  let protocol = "";
+  try {
+    protocol = new URL(trimmed).protocol;
+  } catch {
+    /* falls through to the error below */
+  }
+  if (protocol !== "https:" && protocol !== "http:") {
+    throw new TrustModelError(
+      "edgeUrl (or TRUSTMODEL_EDGE_URL) must be an absolute http(s) URL, " +
+        "e.g. http://trustmodel-edge:8787",
+      { code: "config_error" },
+    );
+  }
+  return trimmed;
 }

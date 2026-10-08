@@ -140,14 +140,20 @@ autoInit({ apiKey, agentId, domain, frameworks?, serviceName?, environment?, bas
   (`POST /api/v1/guardrails/check`) whenever an API key is configured. The two use
   different request bodies: Aurora takes `action_type` / `action_payload` / `subject_id`
   and requires `agentId`; `policy_name` is sent only when given (TRUS-1900).
-  Returns a normalized `Decision { verdict, rule_id, reason, redactions, policy_id,
-  trust_score, latency_ms, stale, source }`. `verdict` is always a string (Aurora:
+  Returns a normalized `Decision { verdict, policy_action, rule_id, reason, redactions,
+  policy_id, trust_score, latency_ms, stale, source }`, plus `enforcement_mode`,
+  `would_be_decision` and `evidence` from Aurora. In monitor mode (TRUS-1903) `verdict`
+  is the applied `allow` and `would_be_decision` is the policy's verdict; `policy_action`
+  is `audit` for an audited permit (TRUS-2158). `verdict` is always a string (Aurora:
   `allow` | `deny` | `redact`; `""` when the reply has none) — callers allow-list on
   `"allow"`. `failMode` ("closed" | "open") applies only when Edge failed **and** there
   is no Aurora fallback, and then only for a transport failure (network error, timeout).
   An Edge that answered with an HTTP error or a malformed reply refused: with no Aurora
   fallback that throws `code: "edge_refused"` in either failMode, never an allow. A
-  fail-open decision carries `rule_id: "fail_open"`, `stale: true` (TRUS-2167).
+  fail-open decision carries `rule_id: "fail_open"`, `stale: true` (TRUS-2167). A request
+  that cannot be built (unserializable `args`, an invalid header value, a non-http(s)
+  URL) throws `code: "request_error"` before any I/O and never falls back or fails open;
+  an invalid `edgeUrl` is a `config_error` at client construction.
 - `agp.boundPolicy(slug)` → `GET /api/v1/guardrails/agents/{slug}/policy/`.
 - **Auth for govern:** per the epic, the guardrails/govern path uses **OAuth
   client-credentials** (token at `/o/token/`, cached + refreshed), whereas eval / score /

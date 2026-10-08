@@ -39,6 +39,7 @@ export class HttpTransport {
     const url = opts.absoluteUrl ?? `${this.cfg.baseUrl}${path}`;
     const requireApiKey = opts.requireApiKey ?? true;
     const headers = { ...this.authHeaders(requireApiKey), ...(opts.headers ?? {}) };
+    const body = prepareRequest(url, headers, opts.body);
 
     const retryable = method === "GET";
     let attempt = 0;
@@ -47,12 +48,7 @@ export class HttpTransport {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? this.cfg.timeoutMs);
       try {
-        const res = await fetch(url, {
-          method,
-          headers,
-          body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
-          signal: controller.signal,
-        });
+        const res = await fetch(url, { method, headers, body, signal: controller.signal });
         if (!res.ok) {
           if (retryable && res.status >= 500 && attempt < this.cfg.maxRetries) {
             attempt++;
@@ -95,6 +91,34 @@ export class HttpTransport {
       body,
     });
     if (!res.ok) throw await toError(res);
+  }
+}
+
+/** Everything that can fail before any I/O: URL, headers, body. These failures are
+ *  deterministic caller or config bugs, so they get their own code (`request_error`)
+ *  instead of `network_error` — a guardrail must never fail open, and retry logic must
+ *  never retry, because of one. Messages name the stage, never the offending value
+ *  (an org id or a tool argument); the original error stays on `err.detail`. */
+function prepareRequest(
+  url: string,
+  headers: Record<string, string>,
+  rawBody: unknown,
+): string | undefined {
+  let stage = "invalid URL";
+  try {
+    const { protocol } = new URL(url);
+    if (protocol !== "https:" && protocol !== "http:") {
+      throw new TypeError(`unsupported URL scheme ${protocol}`);
+    }
+    stage = "invalid header value";
+    new Headers(headers); // the same validation fetch() would apply, done before I/O
+    stage = "request body is not JSON-serializable";
+    return rawBody === undefined ? undefined : JSON.stringify(rawBody);
+  } catch (err) {
+    throw new TrustModelError(`TrustModel request could not be built: ${stage}`, {
+      code: "request_error",
+      detail: err,
+    });
   }
 }
 

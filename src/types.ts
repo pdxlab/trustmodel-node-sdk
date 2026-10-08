@@ -36,6 +36,18 @@ export interface Decision {
   stale?: boolean;
   /** Which transport produced the decision. */
   source?: "edge" | "aurora";
+  /** The action the matched rule asked for: "allow" | "deny" | "redact" | "audit"
+   *  (TRUS-2158). "audit" means permitted and recorded. Enforce on `verdict`; read
+   *  this to tell an audited call from a plain allow. Defaults to `verdict`. */
+  policy_action?: string;
+  /** Aurora only. "monitor" when the org is onboarding in monitor mode (TRUS-1903):
+   *  `verdict` is then always the applied "allow" and `would_be_decision` holds what
+   *  the policy would have enforced. "enforce" otherwise. */
+  enforcement_mode?: "monitor" | "enforce" | string;
+  /** Aurora only, monitor mode: the verdict the policy would have enforced. */
+  would_be_decision?: string | null;
+  /** Aurora only: the raw `evidence` object (rule_id, redactions, engine, ...). */
+  evidence?: Record<string, unknown>;
   [k: string]: unknown;
 }
 
