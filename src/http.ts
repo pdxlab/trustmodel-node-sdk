@@ -70,7 +70,7 @@ export class HttpTransport {
         }
         if (err instanceof TrustModelError) throw err;
         throw new TrustModelError(
-          `TrustModel request failed: ${(err as Error)?.message ?? String(err)}`,
+          `TrustModel request failed: network error (${networkFailureSummary(err)})`,
           { code: "network_error", detail: err },
         );
       } finally {
@@ -106,9 +106,15 @@ function prepareRequest(
 ): string | undefined {
   let stage = "invalid URL";
   try {
-    const { protocol } = new URL(url);
-    if (protocol !== "https:" && protocol !== "http:") {
-      throw new TypeError(`unsupported URL scheme ${protocol}`);
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new TypeError(`unsupported URL scheme ${parsed.protocol}`);
+    }
+    // fetch() refuses a URL with userinfo before any I/O, and its error message
+    // repeats the URL, password included.
+    if (parsed.username || parsed.password) {
+      stage = "URL must not contain credentials";
+      throw new TypeError(stage);
     }
     stage = "invalid header value";
     new Headers(headers); // the same validation fetch() would apply, done before I/O
@@ -120,6 +126,17 @@ function prepareRequest(
       detail: err,
     });
   }
+}
+
+/** Names a fetch failure without its message. Some fetch errors repeat the request URL
+ *  (for example undici's "Request cannot be constructed from a URL that includes
+ *  credentials: <url>"), and error messages end up in caller logs. The error name plus
+ *  an identifier-shaped cause code (ECONNREFUSED, UND_ERR_CONNECT_TIMEOUT) is enough to
+ *  act on; the original error stays on `err.detail`. */
+export function networkFailureSummary(err: unknown): string {
+  const name = err instanceof Error && SAFE_TOKEN.test(err.name) ? err.name : "Error";
+  const cause = (err as { cause?: { code?: unknown } } | null)?.cause?.code;
+  return typeof cause === "string" && SAFE_TOKEN.test(cause) ? `${name}, ${cause}` : name;
 }
 
 async function parseJson(res: Response): Promise<unknown> {

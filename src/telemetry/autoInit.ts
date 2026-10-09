@@ -15,6 +15,7 @@
 
 import { ENVIRONMENT_URLS, type Environment } from "../config.js";
 import { MissingApiKeyError, TrustModelError } from "../errors.js";
+import { networkFailureSummary } from "../http.js";
 
 export interface AutoInitOptions {
   apiKey: string;
@@ -163,7 +164,7 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
     } catch (err) {
       buffer = batch.concat(buffer).slice(0, maxBuffered);
       if (err instanceof TrustModelError) throw err;
-      throw new TrustModelError(`OTLP export error: ${(err as Error)?.message ?? err}`, {
+      throw new TrustModelError(`OTLP export error: network error (${networkFailureSummary(err)})`, {
         code: "otlp_network_error",
         detail: err,
       });

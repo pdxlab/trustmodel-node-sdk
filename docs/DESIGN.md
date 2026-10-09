@@ -152,8 +152,11 @@ autoInit({ apiKey, agentId, domain, frameworks?, serviceName?, environment?, bas
   fallback that throws `code: "edge_refused"` in either failMode, never an allow. A
   fail-open decision carries `rule_id: "fail_open"`, `stale: true` (TRUS-2167). A request
   that cannot be built (unserializable `args`, an invalid header value, a non-http(s)
-  URL) throws `code: "request_error"` before any I/O and never falls back or fails open;
-  an invalid `edgeUrl` is a `config_error` at client construction.
+  URL or one with credentials) throws `code: "request_error"` before any I/O and never
+  falls back or fails open. An unusable `edgeUrl` (no http(s) scheme, credentials, query
+  or fragment) makes `decide()` throw `config_error` before any request; other endpoints
+  never read it. `network_error` messages name the error and cause code only, never
+  `fetch`'s text, which can carry the URL.
 - `agp.boundPolicy(slug)` → `GET /api/v1/guardrails/agents/{slug}/policy/`.
 - **Auth for govern:** per the epic, the guardrails/govern path uses **OAuth
   client-credentials** (token at `/o/token/`, cached + refreshed), whereas eval / score /

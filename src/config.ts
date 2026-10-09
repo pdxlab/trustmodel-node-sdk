@@ -1,7 +1,5 @@
 /** Client configuration + per-environment base URLs (parity with the Python SDK). */
 
-import { TrustModelError } from "./errors.js";
-
 export type Environment = "production" | "qa" | "local";
 
 export type FailMode = "closed" | "open";
@@ -39,6 +37,10 @@ export interface ResolvedConfig {
   baseUrl: string;
   organizationId?: string;
   edgeUrl?: string;
+  /** Set when the configured Edge URL is unusable. `agp.decide()` throws it as
+   *  `config_error` before any request; nothing else reads the Edge URL, so the rest
+   *  of the client keeps working. `edgeUrl` is then undefined. */
+  edgeUrlError?: string;
   timeoutMs: number;
   maxRetries: number;
   failMode: FailMode;
@@ -60,7 +62,7 @@ export function resolveConfig(opts: TrustModelClientOptions = {}): ResolvedConfi
     apiKey: opts.apiKey ?? process.env.TRUSTMODEL_API_KEY,
     baseUrl,
     organizationId: opts.organizationId ?? process.env.TRUSTMODEL_ORGANIZATION_ID,
-    edgeUrl: resolveEdgeUrl(opts.edgeUrl ?? process.env.TRUSTMODEL_EDGE_URL),
+    ...resolveEdgeUrl(opts.edgeUrl ?? process.env.TRUSTMODEL_EDGE_URL),
     timeoutMs: opts.timeoutMs ?? 60_000,
     maxRetries: opts.maxRetries ?? 3,
     failMode: opts.failMode ?? "closed",
@@ -69,26 +71,33 @@ export function resolveConfig(opts: TrustModelClientOptions = {}): ResolvedConfi
   };
 }
 
-/** An Edge URL that cannot be requested (no scheme, a typo) used to fail every call
- *  before any I/O, and under failMode "open" each failure became an allow — one typo
- *  disabled the guardrail for a whole deployment. Reject it where it is configured.
- *  An empty string means "no Edge", as before. The message omits the value, which can
- *  carry credentials in its userinfo. */
-function resolveEdgeUrl(raw: string | undefined): string | undefined {
+/** An Edge URL that cannot be requested as-is (no scheme, a typo, userinfo) used to
+ *  fail every call before any I/O, and under failMode "open" each failure became an
+ *  allow: one config value disabled the guardrail for a whole deployment. A query or
+ *  fragment would make `${edgeUrl}/v1/decide` hit the wrong path. Such a URL is
+ *  recorded as an error that `agp.decide()` throws, rather than thrown here, so an
+ *  Edge setting cannot break evaluation, credits or the CLI. An empty string means
+ *  "no Edge", as before. The message never includes the value: it can carry
+ *  credentials. */
+function resolveEdgeUrl(raw: string | undefined): { edgeUrl?: string; edgeUrlError?: string } {
   const trimmed = raw?.trim().replace(/\/+$/, "");
-  if (!trimmed) return undefined;
-  let protocol = "";
+  if (!trimmed) return {};
+  let usable = false;
   try {
-    protocol = new URL(trimmed).protocol;
+    const u = new URL(trimmed);
+    usable =
+      (u.protocol === "https:" || u.protocol === "http:") &&
+      !u.username &&
+      !u.password &&
+      !u.search &&
+      !u.hash;
   } catch {
-    /* falls through to the error below */
+    /* unparseable: not usable */
   }
-  if (protocol !== "https:" && protocol !== "http:") {
-    throw new TrustModelError(
-      "edgeUrl (or TRUSTMODEL_EDGE_URL) must be an absolute http(s) URL, " +
-        "e.g. http://trustmodel-edge:8787",
-      { code: "config_error" },
-    );
-  }
-  return trimmed;
+  if (usable) return { edgeUrl: trimmed };
+  return {
+    edgeUrlError:
+      "edgeUrl (or TRUSTMODEL_EDGE_URL) must be an absolute http(s) URL with no " +
+      "credentials, query or fragment, e.g. http://trustmodel-edge:8787",
+  };
 }

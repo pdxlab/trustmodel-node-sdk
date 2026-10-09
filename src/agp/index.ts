@@ -34,6 +34,12 @@ export class AgpEndpoint {
 
   /** Decide whether a tool call is allowed. Edge first, Aurora fallback, failMode last. */
   async decide(params: DecideParams): Promise<Decision> {
+    // An unusable Edge URL is never skipped and never reaches failMode: skipping it
+    // would route an Edge-only install to "no Edge", and an Edge install to Aurora,
+    // without anyone noticing the configuration is broken.
+    if (this.cfg.edgeUrlError) {
+      throw new TrustModelError(this.cfg.edgeUrlError, { code: "config_error" });
+    }
     if (typeof params.tool !== "string" || !params.tool.trim()) {
       throw new TrustModelError("agp.decide(): `tool` is required", {
         code: "validation_error",

@@ -3,6 +3,7 @@ import { AgpEndpoint } from "./index.js";
 import { HttpTransport } from "../http.js";
 import { resolveConfig, type TrustModelClientOptions } from "../config.js";
 import { MissingApiKeyError, TrustModelError } from "../errors.js";
+import { TrustModelClient } from "../client.js";
 
 // All data synthetic. No network: global fetch is stubbed per test.
 const BASE = "https://aurora.test";
@@ -421,22 +422,52 @@ describe("agp.decide() — a request that cannot be built never fails open", () 
   });
 });
 
-describe("edgeUrl is validated where it is configured", () => {
-  it("SECURITY: an edgeUrl without a scheme is a config_error at construction, never an allow", () => {
-    expect(() => agp({ edgeUrl: "127.0.0.1:18555", apiKey: undefined, failMode: "open" }))
-      .toThrowError(expect.objectContaining({ code: "config_error" }));
+describe("edgeUrl is validated before any decision", () => {
+  // PR #1 re-review: fetch() refuses a URL with userinfo before any I/O, so a
+  // credentialed edgeUrl failed open on every call under failMode "open".
+  const unusable: Array<[string, string]> = [
+    ["no scheme", "127.0.0.1:18555"],
+    ["a non-http(s) scheme", "ftp://edge.test"],
+    ["user and password", "http://svc:secret@edge.test"],
+    ["a user only", "http://svc@edge.test"],
+    ["a password only", "http://:secret@edge.test"],
+    ["a query", "http://edge.test?x=1"],
+    ["a fragment", "http://edge.test#x"],
+  ];
+
+  it.each(unusable)(
+    "SECURITY: edgeUrl with %s, Edge-only, failMode=open → config_error, never an allow; nothing sent",
+    async (_label, edgeUrl) => {
+      const err = await agp({ edgeUrl, apiKey: undefined, failMode: "open" }).decide(call).catch((e) => e);
+      expect(err).toBeInstanceOf(TrustModelError);
+      expect(err.code).toBe("config_error");
+      expect(err.message).not.toContain("secret");
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("with an API key, an unusable edgeUrl is config_error, not a silent switch to Aurora", async () => {
+    await expect(agp({ edgeUrl: "http://svc:secret@edge.test", failMode: "open" }).decide(call))
+      .rejects.toMatchObject({ code: "config_error" });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("rejects a non-http(s) scheme, and the message does not echo the URL", () => {
-    let err: unknown;
-    try { agp({ edgeUrl: "ftp://user:secret@edge.test" }); } catch (e) { err = e; }
-    expect(err).toMatchObject({ code: "config_error" });
-    expect((err as Error).message).not.toContain("secret");
-  });
-
-  it("validates TRUSTMODEL_EDGE_URL from the environment too", () => {
+  it("validates TRUSTMODEL_EDGE_URL from the environment too", async () => {
     process.env.TRUSTMODEL_EDGE_URL = "edge.internal:8787";
-    expect(() => agp()).toThrowError(expect.objectContaining({ code: "config_error" }));
+    await expect(agp().decide(call)).rejects.toMatchObject({ code: "config_error" });
+  });
+
+  it("an unusable edgeUrl does not break the rest of the client", async () => {
+    fetchMock.mockImplementation(async () => json(200, { credits_remaining: 5 }));
+    const tm = new TrustModelClient({ baseUrl: BASE, apiKey: "tm-test", edgeUrl: "edge.internal:8787" });
+    await expect(tm.credits.get()).resolves.toMatchObject({ credits_remaining: 5 });
+    await expect(tm.agp.decide(call)).rejects.toMatchObject({ code: "config_error" });
+  });
+
+  it("an edgeUrl with a path is accepted", async () => {
+    fetchMock.mockImplementation(async () => json(200, { verdict: "deny" }));
+    await agp({ edgeUrl: "https://edge.test/agp/" }).decide(call);
+    expect(sentUrl()).toBe("https://edge.test/agp/v1/decide");
   });
 
   it("an empty edgeUrl still means no Edge", async () => {
@@ -445,6 +476,47 @@ describe("edgeUrl is validated where it is configured", () => {
     expect(sentUrl()).toBe(`${BASE}/api/v1/guardrails/check`);
   });
 });
+
+describe("credentials never reach an error message", () => {
+  it("SECURITY: a baseUrl with credentials is request_error before any I/O; the password is not in the message", async () => {
+    const err = await agp({ baseUrl: "https://svc:secret@aurora.test" }).decide(call).catch((e) => e);
+    expect(err.code).toBe("request_error");
+    expect(err.message).toContain("must not contain credentials");
+    expect(err.message).not.toContain("secret");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("SECURITY: a network_error names the failure, not fetch's message (which can repeat the URL)", async () => {
+    fetchMock.mockImplementation(async () => {
+      throw Object.assign(new TypeError("fetch failed: https://svc:secret@aurora.test/x"), {
+        cause: { code: "ECONNREFUSED" },
+      });
+    });
+    const err = await agp({ maxRetries: 0 }).decide(call).catch((e) => e);
+    expect(err.code).toBe("network_error");
+    expect(err.message).toBe("TrustModel request failed: network error (TypeError, ECONNREFUSED)");
+    expect(err.detail).toBeInstanceOf(TypeError);
+  });
+
+  it("an error name that is not identifier-shaped is replaced with \"Error\"", async () => {
+    fetchMock.mockImplementation(async () => {
+      const e = new TypeError("x");
+      e.name = "Forged\nline https://svc:secret@aurora.test";
+      throw e;
+    });
+    const err = await agp({ maxRetries: 0 }).decide(call).catch((e) => e);
+    expect(err.message).toBe("TrustModel request failed: network error (Error)");
+  });
+
+  it("a cause code that is not identifier-shaped is left out", async () => {
+    fetchMock.mockImplementation(async () => {
+      throw Object.assign(new TypeError("x"), { cause: { code: "secret value\nforged" } });
+    });
+    const err = await agp({ maxRetries: 0 }).decide(call).catch((e) => e);
+    expect(err.message).toBe("TrustModel request failed: network error (TypeError)");
+  });
+});
+
 
 describe("agp.decide() — monitor mode and audit are visible to the caller (TRUS-1903, TRUS-2158)", () => {
   it("monitor mode: verdict stays the applied allow; enforcement_mode and would_be_decision are surfaced", async () => {
