@@ -97,8 +97,10 @@ export class HttpTransport {
 /** Everything that can fail before any I/O: URL, headers, body. These failures are
  *  deterministic caller or config bugs, so they get their own code (`request_error`)
  *  instead of `network_error` — a guardrail must never fail open, and retry logic must
- *  never retry, because of one. Messages name the stage, never the offending value
- *  (an org id or a tool argument); the original error stays on `err.detail`. */
+ *  never retry, because of one. Neither the message nor `err.detail` carries the
+ *  offending value: `Headers` repeats a rejected header value (an API key, an org id)
+ *  in its message, and `URL` keeps the raw input (a password in userinfo) on `.input`.
+ *  `detail` is `{ stage, name, code }` only. */
 function prepareRequest(
   url: string,
   headers: Record<string, string>,
@@ -121,9 +123,10 @@ function prepareRequest(
     stage = "request body is not JSON-serializable";
     return rawBody === undefined ? undefined : JSON.stringify(rawBody);
   } catch (err) {
+    const e = err as { name?: unknown; code?: unknown } | null;
     throw new TrustModelError(`TrustModel request could not be built: ${stage}`, {
       code: "request_error",
-      detail: err,
+      detail: { stage, name: safeToken(e?.name), code: safeToken(e?.code) },
     });
   }
 }
@@ -137,6 +140,46 @@ export function networkFailureSummary(err: unknown): string {
   const name = err instanceof Error && SAFE_TOKEN.test(err.name) ? err.name : "Error";
   const cause = (err as { cause?: { code?: unknown } } | null)?.cause?.code;
   return typeof cause === "string" && SAFE_TOKEN.test(cause) ? `${name}, ${cause}` : name;
+}
+
+/** Cause codes that mean the peer or the network was unavailable. A refused connection
+ *  covers a restarting sidecar; a timeout or reset covers an overloaded or dropped one.
+ *
+ *  Deliberately absent:
+ *  - ENOTFOUND: NXDOMAIN is what a mistyped host name produces on every call.
+ *  - TLS verification failures: they may mean interception.
+ *  - fetch's "bad port" refusal and any error without a code: nothing was sent.
+ *  None of those is evidence of an outage. */
+const OUTAGE_CAUSE_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CLOSED",
+]);
+
+/** Positive evidence that a `network_error` was an outage rather than a request that
+ *  never left this process. Used to decide whether failMode "open" may apply. An
+ *  `AbortError` can only come from the transport's own timeout timer, because
+ *  `request()` passes no other signal. */
+export function isNetworkOutage(err: unknown): boolean {
+  if (!(err instanceof TrustModelError) || err.code !== "network_error") return false;
+  const d = err.detail as { name?: unknown; cause?: { code?: unknown } } | null | undefined;
+  if (d?.name === "AbortError") return true;
+  const code = d?.cause?.code;
+  return typeof code === "string" && OUTAGE_CAUSE_CODES.has(code);
+}
+
+function safeToken(v: unknown): string | undefined {
+  return typeof v === "string" && SAFE_TOKEN.test(v) ? v : undefined;
 }
 
 async function parseJson(res: Response): Promise<unknown> {

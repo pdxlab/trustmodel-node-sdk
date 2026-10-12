@@ -32,18 +32,32 @@ Intended release: **0.4.0** (behaviour changes below).
   request URL and any password in it. It names the error and its cause code, e.g.
   `TrustModel request failed: network error (TypeError, ECONNREFUSED)`; the original
   error is on `err.detail`. The same applies to telemetry's `otlp_network_error`.
+- A `request_error`'s `err.detail` is `{ stage, name, code }` only. It used to hold the
+  original error, whose message repeats a rejected header value (an API key, an org id)
+  and whose `.input` keeps a URL with its password, so logging the whole error leaked
+  them.
+- An Edge `verdict: "audit"` (an audited permit, TRUS-2158) is returned as
+  `verdict: "allow"`, `policy_action: "audit"`, as the Python SDK does. Before, it came
+  back as `"audit"`, so callers that allow-list `"allow"` blocked every audited call.
 
 ### Changed — check these before upgrading
 - **Edge-only clients with `failMode: "open"` now get real Edge decisions, including
   `deny`.** Before, every call returned allow without contacting Edge.
 - **`failMode: "open"` with an API key** returns Aurora's decision during an Edge outage,
   which may be `deny`, instead of a blanket allow.
-- **`failMode: "open"` fails open only on a transport failure** (network error,
-  timeout). When Edge *answers* with an HTTP error (for example 401 for a revoked key, or
-  5xx) or a malformed reply, and there is no Aurora fallback, `decide()` throws
-  `TrustModelError` with `code: "edge_refused"` and the HTTP `status`, in either failMode.
-  Before, any Edge error under `"open"` returned allow, so a revoked Edge credential
-  silently disabled the guardrail.
+- **`failMode: "open"` fails open only on evidence of a network outage**: a refused,
+  reset or timed-out connection, an unreachable host or network, a temporary DNS failure
+  (`EAI_AGAIN`), or the SDK's own Edge timeout. Everything else throws, in either
+  failMode, when there is no Aurora fallback:
+  - Edge *answered* with an HTTP error (for example 401 for a revoked key, or 5xx) or a
+    malformed reply → `code: "edge_refused"` with the HTTP `status`.
+  - Edge gave no answer for another reason → `code: "edge_unreachable"`. That covers a
+    TLS verification failure (which can mean interception), a host name that does not
+    resolve (`ENOTFOUND`, what a typo produces on every call), and a port `fetch`
+    refuses.
+
+  Before, any Edge error under `"open"` returned allow, so a revoked Edge credential or a
+  single typo silently disabled the guardrail.
 - A fail-open decision is `{ verdict: "allow", rule_id: "fail_open", stale: true }`; the
   `reason: "edge_unreachable_fail_open"` string is gone. Match on `rule_id`.
 - `decide()` throws `TrustModelError` with `code: "validation_error"` (and no `status`)
@@ -53,6 +67,14 @@ Intended release: **0.4.0** (behaviour changes below).
   `Decision` declares `allow | deny | redact` (was `allow | block | challenge`) and always
   carries `source`.
 - The Edge timeout is min(5 s, `timeoutMs`); it was `timeoutMs` (default 60 s).
+- **`timeoutMs` must be from 100 to 2147483647 ms**, or the client constructor throws
+  `code: "config_error"`. A smaller value (including `0`, often meant as "no timeout"),
+  `NaN` or `Infinity` made every request time out on its own (`setTimeout` treats values
+  above 2^31 - 1 as 1 ms), and under `failMode: "open"` every `decide()` returned allow.
+- **The Edge decision is built field by field.** Unknown fields in Edge's reply are no
+  longer copied onto the `Decision`; fields of the wrong type fall back to their empty
+  value; `trust_score` is `null` from Edge (Edge doesn't score); `stale` is `true` only
+  when Edge sends the boolean `true`.
 - `TrustModelError.message` may end with a short summary, e.g.
   `(invalid fields: action_type)`. The full body remains on `err.detail`.
 - **An unusable `edgeUrl` / `TRUSTMODEL_EDGE_URL` makes `agp.decide()` throw**
@@ -62,10 +84,13 @@ Intended release: **0.4.0** (behaviour changes below).
   `decide()` under `failMode: "open"` return allow. The rest of the client (evaluations,
   agentic, credits, the CLI) is unaffected by the Edge setting.
 - `Decision` gains `policy_action` (`"audit"` for an audited permit, otherwise the
-  verdict; TRUS-2158) and, from Aurora, `enforcement_mode` (`"monitor"` | `"enforce"`),
-  `would_be_decision` and the raw `evidence`. In monitor mode (TRUS-1903) `verdict` is the
-  applied `allow` and `would_be_decision` holds the policy's verdict. Enforce on
-  `verdict`.
+  verdict; TRUS-2158; an `audit` label never accompanies a block). From Aurora it also
+  gains `would_be_decision`, the raw `evidence`, and `enforcement_mode`
+  (`"monitor"` | `"enforce"`) when the reply carries it. It is absent for the org
+  fail-mode reply that answers when no policy is loaded, which carries no evidence. In
+  monitor mode (TRUS-1903) `verdict` is the applied `allow` and `would_be_decision` holds
+  the policy's verdict. From Edge it gains `matched_framework_tags` and
+  `policy_version`. Enforce on `verdict`.
 - `agentId` must be a non-blank string when Aurora will be called (whitespace-only was
   sent and rejected by Aurora with a 400).
 
@@ -76,6 +101,14 @@ Intended release: **0.4.0** (behaviour changes below).
   fallback; an Aurora failure always throws (`network_error`, or the HTTP status), in
   either mode. This is the more conservative behaviour and is kept until a product
   decision aligns the two (tracked on TRUS-2170).
+- **What counts as an Edge outage.** Python treats any `requests` connection error as
+  an outage, including a host name that does not resolve and a URL with no scheme. This
+  SDK fails open only on the outage evidence listed above. Python's handling of Edge HTTP
+  errors and configuration errors is TRUS-2170.
+- **`policy_name` left out.** When the caller gives no `policyName`, this SDK leaves
+  `policy_name` out of the Aurora request, so a tenant on the shared evaluator gets its
+  primary policy (TRUS-1900). Python 3.9.0 sends `policy_name: "default"`. This SDK
+  matches the server's contract.
 
 ## [0.3.4]
 

@@ -1,5 +1,7 @@
 /** Client configuration + per-environment base URLs (parity with the Python SDK). */
 
+import { TrustModelError } from "./errors.js";
+
 export type Environment = "production" | "qa" | "local";
 
 export type FailMode = "closed" | "open";
@@ -22,7 +24,7 @@ export interface TrustModelClientOptions {
   organizationId?: string;
   /** Edge sidecar URL for guardrails. Falls back to `TRUSTMODEL_EDGE_URL`. */
   edgeUrl?: string;
-  /** Request timeout in ms. Default: 60000. */
+  /** Request timeout in ms, from 100 to 2147483647. Default: 60000. */
   timeoutMs?: number;
   /** Retry attempts for idempotent GETs / 5xx. Default: 3. */
   maxRetries?: number;
@@ -63,7 +65,7 @@ export function resolveConfig(opts: TrustModelClientOptions = {}): ResolvedConfi
     baseUrl,
     organizationId: opts.organizationId ?? process.env.TRUSTMODEL_ORGANIZATION_ID,
     ...resolveEdgeUrl(opts.edgeUrl ?? process.env.TRUSTMODEL_EDGE_URL),
-    timeoutMs: opts.timeoutMs ?? 60_000,
+    timeoutMs: resolveTimeoutMs(opts.timeoutMs),
     maxRetries: opts.maxRetries ?? 3,
     failMode: opts.failMode ?? "closed",
     userAgent:
@@ -100,4 +102,24 @@ function resolveEdgeUrl(raw: string | undefined): { edgeUrl?: string; edgeUrlErr
       "edgeUrl (or TRUSTMODEL_EDGE_URL) must be an absolute http(s) URL with no " +
       "credentials, query or fragment, e.g. http://trustmodel-edge:8787",
   };
+}
+
+/** Below this no real round trip completes, so every request would time out on its own.
+ *  Under failMode "open" each of those self-inflicted timeouts became an allow on every
+ *  decide() call. */
+const MIN_TIMEOUT_MS = 100;
+/** setTimeout treats anything above 2^31 - 1 ms as 1 ms. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/** Unlike the Edge URL, the timeout governs every endpoint, so an unusable value is
+ *  rejected when the client is built. 0 is rejected rather than read as "no timeout". */
+function resolveTimeoutMs(raw: number | undefined): number {
+  const t = raw ?? 60_000;
+  if (typeof t !== "number" || !Number.isFinite(t) || t < MIN_TIMEOUT_MS || t > MAX_TIMEOUT_MS) {
+    throw new TrustModelError(
+      `timeoutMs must be a number of milliseconds from ${MIN_TIMEOUT_MS} to ${MAX_TIMEOUT_MS}`,
+      { code: "config_error" },
+    );
+  }
+  return t;
 }

@@ -9,6 +9,7 @@ import type { HttpTransport } from "../http.js";
 import type { ResolvedConfig } from "../config.js";
 import type { Decision } from "../types.js";
 import { TrustModelError } from "../errors.js";
+import { isNetworkOutage } from "../http.js";
 
 /** Parity with the Python SDK's `_EDGE_TIMEOUT_SECONDS`. Edge is in-VPC; a slow Edge
  *  should hand over to Aurora quickly instead of holding the tool call for the
@@ -101,7 +102,8 @@ export class AgpEndpoint {
     // Edge failed and there is no Aurora fallback. An Edge that answered (an HTTP error,
     // e.g. 401 for a revoked key, or a malformed reply) is a refusal, not an outage:
     // fail-open would silently disable the guardrail, so it always blocks.
-    if (!isTransportFailure(lastEdgeError)) {
+    const noAnswer = lastEdgeError instanceof TrustModelError && lastEdgeError.code === "network_error";
+    if (!noAnswer) {
       const status = lastEdgeError instanceof TrustModelError ? lastEdgeError.status : undefined;
       throw new TrustModelError(
         `Edge refused the decision${status ? ` (HTTP ${status})` : " (malformed reply)"} and ` +
@@ -109,10 +111,15 @@ export class AgpEndpoint {
         { code: "edge_refused", status, detail: lastEdgeError },
       );
     }
-    // Only a genuine transport failure (network error, timeout) reaches failMode.
-    if (this.cfg.failMode === "open") {
+    // No answer from Edge. failMode "open" applies only with positive evidence of an
+    // outage (refused or reset connection, unreachable host, the SDK's own timeout).
+    // Anything else (a port fetch refuses, a TLS verification failure, an unknown
+    // error) may never have left this process, so it is not allowed to become an allow:
+    // the same allow-listing decide() applies to verdicts.
+    if (this.cfg.failMode === "open" && isNetworkOutage(lastEdgeError)) {
       return {
         verdict: "allow",
+        policy_action: "allow",
         rule_id: "fail_open",
         reason: "Edge unreachable and failMode=open",
         source: "edge",
@@ -120,7 +127,10 @@ export class AgpEndpoint {
       };
     }
     throw new TrustModelError(
-      "Edge unreachable and no Aurora fallback configured (failMode=closed)",
+      this.cfg.failMode === "open"
+        ? "Edge request failed without evidence of a network outage, so failMode=open " +
+            `does not apply, and no Aurora fallback is configured (${(lastEdgeError as Error).message})`
+        : "Edge unreachable and no Aurora fallback configured (failMode=closed)",
       { code: "edge_unreachable", detail: lastEdgeError },
     );
   }
@@ -181,36 +191,60 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+function stringOr(v: unknown, fallback: string): string {
+  return typeof v === "string" ? v : fallback;
+}
+
+function nonBlankOrNull(v: unknown): string | null {
+  return typeof v === "string" && v.trim() ? v : null;
+}
+
+function stringList(v: unknown): string[] {
+  return Array.isArray(v) ? v.map(String) : [];
+}
+
 /** Thrown inside the Edge try block, so a malformed Edge reply falls back to Aurora
- *  like any other Edge failure instead of becoming an unusable decision. */
+ *  like any other Edge failure instead of becoming an unusable decision.
+ *
+ *  Built field by field, never by spreading the reply, so Edge can't set a field to a
+ *  type the SDK doesn't declare, and unknown fields are dropped (same as the Python SDK's
+ *  `_decision_from_edge`).
+ *
+ *  TRUS-2158: Edge reports an audited permit as `verdict: "audit"`, where Aurora sends
+ *  `decision: "allow"` plus `policy_action: "audit"`. Normalized to Aurora's shape, so
+ *  `verdict` stays allow | deny | redact and an audited call runs. */
 function decisionFromEdge(raw: unknown): Decision {
   if (!isPlainObject(raw)) {
     throw new TrustModelError("Edge returned a non-object decision", {
       code: "edge_malformed_response",
     });
   }
-  // Spread first: the normalized fields must win over anything Edge sends.
-  const verdict = verdictOf(raw.verdict);
+  const edgeVerdict = verdictOf(raw.verdict);
   return {
-    ...raw,
-    verdict,
-    policy_action: policyActionOf(raw.policy_action, verdict),
-    redactions: Array.isArray(raw.redactions) ? raw.redactions.map(String) : [],
+    verdict: edgeVerdict === "audit" ? "allow" : edgeVerdict,
+    policy_action: edgeVerdict,
+    rule_id: stringOr(raw.rule_id, ""),
+    reason: stringOr(raw.reason, ""),
+    redactions: stringList(raw.redactions),
+    matched_framework_tags: stringList(raw.matched_framework_tags),
+    policy_id: nonBlankOrNull(raw.policy_id),
+    policy_version: nonBlankOrNull(raw.policy_version),
+    // Edge doesn't score.
+    trust_score: null,
+    latency_ms: Number.isFinite(raw.latency_ms) ? (raw.latency_ms as number) : 0,
+    // Edge's own flag: it decided from a cached policy it could not refresh.
+    stale: raw.stale === true,
     source: "edge",
   };
 }
 
-/** HttpTransport wraps every fetch failure — DNS, refused connection, TLS, timeout
- *  abort — as `network_error`, with no HTTP status. Failures before any I/O are
- *  `request_error` and never reach here. Anything else came from an Edge that answered. */
-function isTransportFailure(err: unknown): boolean {
-  return err instanceof TrustModelError && err.code === "network_error";
-}
-
 /** The governance action the matched rule asked for (TRUS-2158): `audit` for an
- *  audited permit, otherwise the verdict. Enforce on `verdict`, never on this. */
+ *  audited permit, otherwise the verdict. Enforce on `verdict`, never on this. Only an
+ *  allow can carry `audit`, as in aurora-gateway's `policy_action_for`: a block is
+ *  reported as the block it is. */
 function policyActionOf(v: unknown, verdict: string): string {
-  return typeof v === "string" && v ? v : verdict;
+  if (typeof v !== "string" || !v) return verdict;
+  return v === "audit" && verdict !== "allow" ? verdict : v;
 }
 
 /** Aurora answers `{decision, policy_action, policy_id, reason, trust_score, evidence,
@@ -228,7 +262,11 @@ function decisionFromAurora(raw: unknown): Decision {
   return {
     verdict,
     policy_action: policyActionOf(r.policy_action, verdict),
-    enforcement_mode: typeof evidence.enforcement_mode === "string" ? evidence.enforcement_mode : "enforce",
+    // Only when the reply says so. The org fail-mode reply (no policy loaded) carries no
+    // evidence; labelling it "enforce" would present an allow no policy made as enforced.
+    ...(typeof evidence.enforcement_mode === "string"
+      ? { enforcement_mode: evidence.enforcement_mode }
+      : {}),
     would_be_decision:
       typeof evidence.would_be_decision === "string" ? evidence.would_be_decision : null,
     evidence,

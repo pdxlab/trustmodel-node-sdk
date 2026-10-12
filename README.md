@@ -50,9 +50,13 @@ const agentRun = await tm.agentic.evaluate({
 
 // Governance — gate a tool call. Allow-list the verdict: anything other than
 // "allow" (including "") means do not run the tool.
+// Aurora decisions also need your organization id: `organizationId` or
+// TRUSTMODEL_ORGANIZATION_ID, or the call fails with `organization_required`.
+// `args` are stored verbatim with the decision for audit, so send only what the policy
+// needs: never credentials, PHI or other personal data it doesn't match on.
 const decision = await tm.agp.decide({
   tool: "send_email",
-  args: { to: "user@example.com" },
+  args: { recipient_domain: "example.com" },
   agentId: "my-agent",   // required whenever the decision comes from Aurora
 });
 if (decision.verdict !== "allow") {
@@ -116,9 +120,24 @@ The **dependency-free** `autoInit()` above needs none of these — it's the edge
 | `baseUrl` | `TRUSTMODEL_BASE_URL` | per `environment` |
 | `environment` | — | `production` (`qa`, `local`) |
 | `organizationId` | `TRUSTMODEL_ORGANIZATION_ID` | — (→ `X-Organization-ID`) |
-| `edgeUrl` | `TRUSTMODEL_EDGE_URL` | — (guardrails Edge) |
+| `edgeUrl` | `TRUSTMODEL_EDGE_URL` | — (guardrails Edge; absolute `http(s)` URL with no credentials, query or fragment) |
+| `timeoutMs` | — | `60000` (100–2147483647 ms) |
+| `failMode` | — | `closed`. `open` allows a call only when Edge is unreachable due to a network outage and there is no Aurora fallback |
 
-Auth is `Authorization: Bearer <apiKey>` — identical to the Python SDK.
+Auth is `Authorization: Bearer <apiKey>` plus `X-Organization-ID`, identical to the Python
+SDK's API-key mode. The Node SDK does not yet support OAuth client credentials, so the
+`govern:enforce` credentials issued by Add to Governance → Direct HTTP can't be used here.
+
+### `agp.decide()` errors (`TrustModelError.code`)
+
+| Code | Meaning | Fails open? |
+|---|---|---|
+| `validation_error` | Bad `tool`, `policyName` or `agentId` | Never |
+| `config_error` | Unusable `edgeUrl` (thrown by `decide()`) or `timeoutMs` (thrown by the constructor) | Never |
+| `request_error` | The request couldn't be built: unserializable `args`, an invalid header value, a URL with credentials | Never |
+| `edge_refused` | Edge answered with an HTTP error or a malformed reply, and there's no Aurora fallback | Never |
+| `edge_unreachable` | Edge gave no answer, and either `failMode` is `closed` or there's no evidence of a network outage | `failMode: "open"` returns `{ verdict: "allow", rule_id: "fail_open", stale: true }` instead, only on a network outage |
+| `network_error` | Aurora couldn't be reached | Never (see the CHANGELOG divergence note) |
 
 ## License
 
