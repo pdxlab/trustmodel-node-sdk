@@ -135,10 +135,38 @@ autoInit({ apiKey, agentId, domain, frameworks?, serviceName?, environment?, bas
   edge exporter. Decide in slice 3.
 
 ### 3.3 AGP / governance (`tm.agp` / `tm.guardrails`)
-- `guardrails.decide({ tool, args, subject?, agentId?, policyName? })` → **Edge first**
-  (`POST {edgeUrl}/v1/decide`), fallback **Aurora** (`POST /api/v1/guardrails/check`);
-  returns a normalized `Decision { verdict, ruleId, reason, redactions, ... }`. Honors
-  `failMode` ("closed" | "open") when the Edge is unreachable.
+- `agp.decide({ tool, args, subject?, agentId?, policyName? })` → **Edge first**
+  (`POST {edgeUrl}/v1/decide`, timeout min(5 s, `timeoutMs`)), then **Aurora**
+  (`POST /api/v1/guardrails/check`) whenever an API key is configured. The two use
+  different request bodies: Aurora takes `action_type` / `action_payload` / `subject_id`
+  and requires `agentId`; `policy_name` is sent only when given (TRUS-1900).
+  Returns a normalized `Decision { verdict, policy_action, rule_id, reason, redactions,
+  policy_id, trust_score, latency_ms, stale, source }`. From Aurora it adds
+  `would_be_decision`, `evidence`, and `enforcement_mode` when the reply carries it (the
+  org fail-mode reply does not). From Edge it adds `matched_framework_tags` and
+  `policy_version`; the Edge decision is built field by field, never by spreading the
+  reply. In monitor mode (TRUS-1903) `verdict` is the applied `allow` and
+  `would_be_decision` is the policy's verdict. `policy_action` is `audit` for an audited
+  permit (TRUS-2158); an Edge `verdict: "audit"` is normalized to `verdict: "allow"`,
+  `policy_action: "audit"`, as in the Python SDK. `verdict` is always a string (Aurora:
+  `allow` | `deny` | `redact`; `""` when the reply has none) — callers allow-list on
+  `"allow"`. `failMode` ("closed" | "open") applies only when Edge failed **and** there
+  is no Aurora fallback, and then only on positive evidence of an outage
+  (`isNetworkOutage` in `src/http.ts`: a refused, reset or timed-out connection, an
+  unreachable host or network, `EAI_AGAIN`, or the transport's own timeout). A TLS
+  verification failure, `ENOTFOUND`, a port `fetch` refuses, or an error with no cause
+  code throws `edge_unreachable` instead.
+  An Edge that answered with an HTTP error or a malformed reply refused: with no Aurora
+  fallback that throws `code: "edge_refused"` in either failMode, never an allow. A
+  fail-open decision carries `rule_id: "fail_open"`, `stale: true` (TRUS-2167). A request
+  that cannot be built (unserializable `args`, an invalid header value, a non-http(s)
+  URL or one with credentials) throws `code: "request_error"` before any I/O and never
+  falls back or fails open; its `detail` is `{ stage, name, code }`, never the original
+  error, which can repeat a header value or a URL password. `timeoutMs` outside
+  100–2147483647 ms is a `config_error` at construction. An unusable `edgeUrl` (no http(s) scheme, credentials, query
+  or fragment) makes `decide()` throw `config_error` before any request; other endpoints
+  never read it. `network_error` messages name the error and cause code only, never
+  `fetch`'s text, which can carry the URL.
 - `agp.boundPolicy(slug)` → `GET /api/v1/guardrails/agents/{slug}/policy/`.
 - **Auth for govern:** per the epic, the guardrails/govern path uses **OAuth
   client-credentials** (token at `/o/token/`, cached + refreshed), whereas eval / score /

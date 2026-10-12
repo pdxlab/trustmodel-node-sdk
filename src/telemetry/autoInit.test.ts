@@ -61,6 +61,22 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
     await tm.shutdown();
   });
 
+  it("SECURITY: an export network error does not repeat fetch's message (it can carry the URL)", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockRejectedValue(
+      Object.assign(new TypeError("fetch failed: https://svc:secret@otel.test/v1/traces"), {
+        cause: { code: "ENOTFOUND" },
+      }),
+    );
+    const tm = autoInit({ apiKey: "tm-abc", agentId: "a", domain: "general_ai", flushIntervalMs: 0 });
+    await tm.span("s", async () => 1);
+    const err = await tm.flush().catch((e) => e);
+    expect(err.code).toBe("otlp_network_error");
+    expect(err.message).toBe("OTLP export error: network error (TypeError, ENOTFOUND)");
+    expect(err.message).not.toContain("secret");
+    fetchMock.mockResolvedValue(new Response(null, { status: 200 }));
+    await tm.shutdown();
+  });
+
   it("records the span even when fn throws, then rethrows", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 200 }));
     const tm = autoInit({

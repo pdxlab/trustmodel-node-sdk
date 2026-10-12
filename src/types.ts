@@ -20,12 +20,42 @@ export interface Credits {
   [k: string]: unknown;
 }
 
-/** Normalized guardrail decision (Edge or Aurora). */
+/** Normalized guardrail decision (Edge or Aurora). Field names follow the Python
+ *  SDK's `Decision` so the two SDKs read the same way. */
 export interface Decision {
-  verdict: "allow" | "block" | "challenge" | string;
+  /** "allow" | "deny" | "redact". Enforce on this field: treat anything other than
+   *  "allow", including "", as not allowed. An Edge `verdict: "audit"` arrives here
+   *  as "allow" (it is a permitted, recorded call). */
+  verdict: "allow" | "deny" | "redact" | string;
+  /** The action the matched rule asked for: "allow" | "deny" | "redact" | "audit"
+   *  (TRUS-2158). "audit" means permitted and recorded, and only ever accompanies
+   *  `verdict: "allow"`. Read it for reporting; never enforce on it. */
+  policy_action?: string;
   rule_id?: string;
   reason?: string;
-  redactions?: unknown[];
+  redactions?: string[];
+  policy_id?: string | null;
+  /** Edge only. */
+  policy_version?: string | null;
+  /** Edge only. */
+  matched_framework_tags?: string[];
+  /** Aurora only; always null from Edge. */
+  trust_score?: number | null;
+  latency_ms?: number;
+  /** Edge: the decision came from a cached policy Edge could not refresh. SDK: a
+   *  synthesized fail-open allow (`rule_id: "fail_open"`). Never true from Aurora. */
+  stale?: boolean;
+  /** Which transport produced the decision. */
+  source?: "edge" | "aurora";
+  /** Aurora only, and only when the reply says so (absent for the org fail-mode reply
+   *  that answers when no policy is loaded). "monitor" when the org is onboarding in
+   *  monitor mode (TRUS-1903): `verdict` is then the applied "allow" and
+   *  `would_be_decision` holds what the policy would have enforced. */
+  enforcement_mode?: "monitor" | "enforce" | string;
+  /** Aurora only, monitor mode: the verdict the policy would have enforced. */
+  would_be_decision?: string | null;
+  /** Aurora only: the raw `evidence` object (rule_id, redactions, engine, ...). */
+  evidence?: Record<string, unknown>;
   [k: string]: unknown;
 }
 
