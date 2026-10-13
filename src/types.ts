@@ -82,6 +82,9 @@ export interface AgenticTrace {
   goal?: string;
   name?: string;
   agent_framework?: string;
+  /** The model the agent ran on, e.g. its model id. Stored on the evaluation run and
+   *  shown as "Model" on the console's result page. Absent when unknown; never "". */
+  agent_model?: string;
   steps: TraceStep[];
   [k: string]: unknown;
 }

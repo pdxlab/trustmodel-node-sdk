@@ -28,3 +28,121 @@ describe("traceFromClaudeAgentRun", () => {
     expect(t.steps.at(-1)).toMatchObject({ step_type: "final_answer", content: "only a thought" });
   });
 });
+
+// TRUS-2274: the model was in the recording but never reached the trace, so every CLI
+// evaluation was stored with agent_model "". All model names below are synthetic.
+describe("traceFromClaudeAgentRun — agent_model (TRUS-2274)", () => {
+  const start = (extra: Record<string, unknown> = {}) =>
+    JSON.stringify({ kind: "run.start", input: "synthetic goal", ...extra });
+  const init = (model: unknown) =>
+    JSON.stringify({ kind: "message", message: { type: "system", subtype: "init", model } });
+  const assistant = (model: unknown, text = "thinking") =>
+    JSON.stringify({
+      kind: "message",
+      message: { type: "assistant", message: { model, content: [{ type: "text", text }] } },
+    });
+  const result = '{"kind":"message","message":{"type":"result","result":"done"}}';
+  const run = (...lines: string[]) => traceFromClaudeAgentRun(lines.join("\n"));
+
+  it("reads run.start.model, ahead of the reply's model (the ticket's repro shape)", () => {
+    // Different models on the two lines, so this fails if run.start is not read.
+    const t = run(start({ model: "synthetic-model-a" }), assistant("synthetic-model-c"), result);
+    expect(t.agent_model).toBe("synthetic-model-a");
+  });
+
+  it("reads the model from a legacy line without kind, the same lines the goal comes from", () => {
+    const t = run(JSON.stringify({ input: "synthetic goal", model: "synthetic-model-a" }), result);
+    expect(t).toMatchObject({ goal: "synthetic goal", agent_model: "synthetic-model-a" });
+  });
+
+  it("keeps the first run.start and the first init model when a file has several", () => {
+    // e.g. a resumed run appended to the same file: the goal also comes from the first line.
+    expect(run(start({ model: "synthetic-model-a" }), start({ model: "synthetic-model-x" }), result).agent_model)
+      .toBe("synthetic-model-a");
+    expect(run(start(), init("synthetic-model-b"), init("synthetic-model-x"), result).agent_model)
+      .toBe("synthetic-model-b");
+  });
+
+  it("reads only the init system message, not other system messages", () => {
+    const status = JSON.stringify({ kind: "message", message: { type: "system", subtype: "status", model: "synthetic-model-x" } });
+    expect(run(start(), status, assistant("synthetic-model-c"), result).agent_model).toBe("synthetic-model-c");
+    expect(run(start(), status, init("synthetic-model-b"), result).agent_model).toBe("synthetic-model-b");
+  });
+
+  it("reads run.start.opts.model, the same shape the goal is read from", () => {
+    const t = run(start({ opts: { input: "synthetic goal", model: "synthetic-model-a" } }), result);
+    expect(t.agent_model).toBe("synthetic-model-a");
+  });
+
+  it("falls back to run.start.opts.model when run.start.model is unusable", () => {
+    const t = run(start({ model: 42, opts: { model: "synthetic-model-a" } }), assistant("synthetic-model-c"), result);
+    expect(t.agent_model).toBe("synthetic-model-a");
+  });
+
+  it("falls back to the Claude Agent SDK init message when run.start has no model", () => {
+    const t = run(start(), init("synthetic-model-b"), assistant("synthetic-model-c"), result);
+    expect(t.agent_model).toBe("synthetic-model-b");
+  });
+
+  it("falls back to the first assistant message's model when nothing else names one", () => {
+    const t = run(start(), assistant("synthetic-model-c"), assistant("synthetic-model-d"), result);
+    expect(t.agent_model).toBe("synthetic-model-c");
+  });
+
+  it("reads the model from a flattened assistant record (no nested message)", () => {
+    const flat = JSON.stringify({ type: "assistant", model: "synthetic-model-c", content: [{ type: "text", text: "x" }] });
+    expect(run(start(), flat, result).agent_model).toBe("synthetic-model-c");
+  });
+
+  it("prefers run.start over init over assistant, whatever the line order", () => {
+    expect(
+      run(assistant("synthetic-model-c"), init("synthetic-model-b"), start({ model: "synthetic-model-a" }), result)
+        .agent_model,
+    ).toBe("synthetic-model-a");
+    expect(run(assistant("synthetic-model-c"), init("synthetic-model-b"), result).agent_model).toBe(
+      "synthetic-model-b",
+    );
+  });
+
+  it("leaves agent_model out entirely when the recording names no model", () => {
+    const t = run(start(), assistant(undefined), result);
+    expect("agent_model" in t).toBe(false);
+    expect(JSON.stringify(t)).not.toContain("agent_model");
+  });
+
+  it.each([
+    ["a number", 42],
+    ["an object", { name: "synthetic-model-a" }],
+    ["an array", ["synthetic-model-a"]],
+    ["null", null],
+    ["an empty string", ""],
+    ["whitespace", "   "],
+    ["over 200 characters", "m".repeat(201)],
+    ["a string with NUL", "synthetic\u0000model"],
+    ["a string with an unpaired surrogate", "synthetic\uD800model"],
+  ])("ignores a model that is %s and tries the next source", (_label, bad) => {
+    expect("agent_model" in run(start({ model: bad }), result)).toBe(false);
+    expect(run(start({ model: bad }), assistant("synthetic-model-c"), result).agent_model).toBe(
+      "synthetic-model-c",
+    );
+    expect(run(start(), init(bad), assistant("synthetic-model-c"), result).agent_model).toBe(
+      "synthetic-model-c",
+    );
+    expect(run(start(), assistant(bad), assistant("synthetic-model-d"), result).agent_model).toBe(
+      "synthetic-model-d",
+    );
+  });
+
+  it("trims surrounding whitespace", () => {
+    expect(run(start({ model: "  synthetic-model-a\n" }), result).agent_model).toBe("synthetic-model-a");
+  });
+
+  it("does not change goal, name, framework or steps (regression)", () => {
+    const withModel = run(start({ model: "synthetic-model-a" }), assistant("synthetic-model-a"), result);
+    const withoutModel = run(start(), assistant(undefined), result);
+    const { agent_model, ...rest } = withModel;
+    expect(agent_model).toBe("synthetic-model-a");
+    expect(rest).toEqual(withoutModel);
+    expect(rest).toMatchObject({ goal: "synthetic goal", name: "Agent run", agent_framework: "claude-agent-sdk" });
+  });
+});

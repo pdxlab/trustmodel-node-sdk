@@ -7,7 +7,30 @@ before 1.0, a minor bump marks a behaviour change.
 
 Intended release: **0.4.0** (behaviour changes below).
 
+### Added
+- `trustmodel eval-agent --model <name>` sets the model the agent ran on, overriding the
+  one the recording or trace names. A `--model` with no usable name after it (missing,
+  blank, another option, over 200 characters), or in the `--model=<name>` form, is an
+  error, checked before anything is read or sent. The CLI summary has a `▶ model:` line,
+  and `--dry-run` shows `agent_model` in the trace (TRUS-2274).
+
 ### Fixed
+- `trustmodel eval-agent` sends the model the agent ran on as `agent_model`, so an
+  evaluation's **Model** shows it on the console result page (instead of "—") and in the
+  PDF report (TRUS-2274). It is read from the recording: the start line (`model`, or
+  `opts.model`), else the Claude Agent SDK `system`/`init` message, else the first
+  assistant message; the first of each kind wins. Only a usable model name counts: a
+  non-blank string of at most 200 characters with no NUL. Anything else is ignored, and
+  an unusable `agent_model` in a `--trace` file is dropped rather than sent.
+- `agentic.evaluate()` sends the trace's `agent_model` as the top-level field when
+  `agentModel` isn't passed, as it already did for `goal`, `name` and `agent_framework`.
+  The server reads it from an inline trace itself, but not on the upload path. An
+  unusable `agentModel` (blank, not a string, over 200 characters) counts as not given;
+  with no model at all `agent_model` is left out. The trace is sent as given (TRUS-2274).
+- `eval-agent` escapes control characters in what it prints from a file or an error: the
+  recording's file name, framework and model in the summary, and error messages and
+  details (as `?`), and the `--dry-run` trace (as `\uXXXX`). A crafted file can no longer
+  send escape sequences to the terminal through them.
 - `agp.decide()` sends Aurora's request fields (`action_type`, `action_payload`,
   `subject_id`) instead of the Edge ones, which Aurora rejected with
   `400 {"action_type": ["This field is required."]}` (TRUS-1856).
@@ -109,6 +132,9 @@ Intended release: **0.4.0** (behaviour changes below).
   `policy_name` out of the Aurora request, so a tenant on the shared evaluator gets its
   primary policy (TRUS-1900). Python 3.9.0 sends `policy_name: "default"`. This SDK
   matches the server's contract.
+- **`agent_model` from a trace.** Python 3.9.0's `agentic.evaluate()` sends
+  `agent_model` only when the caller passes it; it doesn't read it from the trace file.
+  This SDK falls back to the trace's `agent_model` (TRUS-2274).
 
 ## [0.3.4]
 

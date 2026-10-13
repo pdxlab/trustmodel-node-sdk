@@ -8,6 +8,7 @@
 import type { HttpTransport } from "../http.js";
 import type { AgenticEvaluation, AgenticTrace } from "../types.js";
 import { TrustModelError } from "../errors.js";
+import { modelName } from "../text.js";
 
 export interface EvaluateAgentParams {
   /** Inline trace (object or array) — the one-call path. Provide this OR `filePath`. */
@@ -17,6 +18,9 @@ export interface EvaluateAgentParams {
   goal?: string;
   name?: string;
   agentFramework?: string;
+  /** The model the agent ran on. Defaults to the trace's `agent_model`. A value that
+   *  isn't a usable model name (blank, not a string, over 200 characters) counts as
+   *  not given; with neither, `agent_model` is left out of the request. */
   agentModel?: string;
   frameworks?: string[];
   controlIds?: string[];
@@ -30,8 +34,8 @@ export class AgenticEndpoint {
 
   /** Evaluate an agent run. With a `trace`, sends it INLINE (one call, no upload —
    *  TRUS-1691); if the gateway doesn't yet accept an inline trace (older deploy → 400),
-   *  falls back to upload-url → PUT → evaluate. Metadata (goal / name / agent_framework)
-   *  is derived from the trace root when not passed explicitly. */
+   *  falls back to upload-url → PUT → evaluate. Metadata (goal / name / agent_framework /
+   *  agent_model) is derived from the trace root when not passed explicitly. */
   async evaluate(params: EvaluateAgentParams): Promise<AgenticEvaluation> {
     if (!params.trace && !params.filePath) {
       throw new Error("evaluate() requires either `trace` or `filePath`.");
@@ -41,13 +45,17 @@ export class AgenticEndpoint {
     const goal = params.goal ?? root?.goal;
     const name = params.name ?? root?.name ?? "Agent run";
     const agentFramework = params.agentFramework ?? root?.agent_framework ?? "custom";
+    // TRUS-2274: the server copies agent_model from an inline trace's root, but not on the
+    // upload (file_path) path, so send it top-level too. Only this top-level copy is
+    // filtered; the trace is sent as the caller gave it.
+    const agentModel = modelName(params.agentModel) ?? modelName(root?.agent_model);
     if (!goal) throw new Error("A `goal` is required (pass it, or include it in the trace).");
 
     const meta: Record<string, unknown> = {
       goal,
       name,
       agent_framework: agentFramework,
-      agent_model: params.agentModel,
+      agent_model: agentModel,
       frameworks: params.frameworks,
       control_ids: params.controlIds,
       governed_agent: params.governedAgent,

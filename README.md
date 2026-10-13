@@ -26,7 +26,13 @@ npm i @trustmodel/sdk
 export TRUSTMODEL_API_KEY=tm-...
 npx trustmodel eval-agent           # auto-detects .codenow/runs recordings → TrustScore
 # npx trustmodel eval-agent --trace trace.json --agent my-agent
+# npx trustmodel eval-agent --run run.jsonl --model <model-id> --dry-run
 ```
+
+The model the agent ran on is read from the recording and stored on the evaluation (it
+shows as **Model** on the result page). Pass `--model <model-id>` to set it when the
+recording doesn't name one, or to override it (`--model <name>`, with a space). `--dry-run`
+prints what would be sent.
 
 ## Quick start
 

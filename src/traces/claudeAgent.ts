@@ -2,18 +2,25 @@
  *
  * The Claude Agent SDK's `query()` yields messages; agent recorders (e.g. CodeNow's
  * `.codenow/runs/<slug>/*.jsonl`) persist each as `{ kind: "message", message }` lines.
- * This turns that into the `{ goal, steps[] }` shape `tm.agentic.evaluate()` wants, so a
- * one-command CLI eval works out of the box. */
+ * This turns that into the `{ goal, agent_model?, steps[] }` shape `tm.agentic.evaluate()`
+ * wants, so a one-command CLI eval works out of the box. */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgenticTrace, TraceStep } from "../types.js";
+import { modelName } from "../text.js";
 
 /** Convert recorded-run JSONL (one JSON object per line) into an agentic trace. */
 export function traceFromClaudeAgentRun(jsonl: string): AgenticTrace {
   const steps: TraceStep[] = [];
   let goal = "";
   const toolNameById = new Map<string, string>();
+  // TRUS-2274: the model the run used. A recording can name it in three places; the
+  // first one found in each is kept, and they are ranked after the loop, so line order
+  // doesn't matter. The file is untrusted input: only a usable name counts (modelName).
+  let startModel: string | undefined; // recorder's run.start line
+  let initModel: string | undefined; // Claude Agent SDK system/init message
+  let assistantModel: string | undefined; // first assistant message (the API reply)
 
   for (const line of jsonl.split("\n")) {
     if (!line.trim()) continue;
@@ -26,6 +33,7 @@ export function traceFromClaudeAgentRun(jsonl: string): AgenticTrace {
 
     if (rec.kind === "run.start" || (rec.input && !rec.message)) {
       goal ||= String(rec.input ?? rec.opts?.input ?? "");
+      startModel ??= modelName(rec.model) ?? modelName(rec.opts?.model);
       continue;
     }
     if (rec.kind && rec.kind !== "message") continue;
@@ -33,6 +41,7 @@ export function traceFromClaudeAgentRun(jsonl: string): AgenticTrace {
     if (!m || typeof m !== "object") continue;
 
     if (m.type === "assistant") {
+      assistantModel ??= modelName(m.message?.model) ?? modelName(m.model);
       const content = m.message?.content ?? m.content ?? [];
       for (const b of Array.isArray(content) ? content : []) {
         if (b?.type === "text" && b.text) {
@@ -62,6 +71,8 @@ export function traceFromClaudeAgentRun(jsonl: string): AgenticTrace {
     } else if (m.type === "result") {
       const text = m.result ?? m.message ?? "";
       if (text) steps.push({ step_type: "final_answer", content: String(text) });
+    } else if (m.type === "system" && m.subtype === "init") {
+      initModel ??= modelName(m.model);
     }
   }
 
@@ -70,10 +81,14 @@ export function traceFromClaudeAgentRun(jsonl: string): AgenticTrace {
     if (lastThought) steps.push({ step_type: "final_answer", content: lastThought.content });
   }
 
+  // The run.start line is what the recorder was configured with; init is what the SDK
+  // resolved; the assistant message is what the API reported. Absent if none names one.
+  const agentModel = startModel ?? initModel ?? assistantModel;
   return {
     goal: goal || "Agent conversation",
     name: "Agent run",
     agent_framework: "claude-agent-sdk",
+    ...(agentModel ? { agent_model: agentModel } : {}),
     steps,
   };
 }
