@@ -8,7 +8,7 @@
 import type { HttpTransport } from "../http.js";
 import type { AgenticEvaluation, AgenticTrace } from "../types.js";
 import { TrustModelError } from "../errors.js";
-import { modelName } from "../text.js";
+import { modelName, nonBlank } from "../text.js";
 
 export interface EvaluateAgentParams {
   /** Inline trace (object or array) — the one-call path. Provide this OR `filePath`. */
@@ -18,15 +18,32 @@ export interface EvaluateAgentParams {
   goal?: string;
   name?: string;
   agentFramework?: string;
-  /** The model the agent ran on. Defaults to the trace's `agent_model`. A value that
-   *  isn't a usable model name (blank, not a string, over 200 characters) counts as
-   *  not given; with neither, `agent_model` is left out of the request. */
+  /** The model the agent ran on. Defaults to the trace's `agent_model`. Blank counts as
+   *  not given; any other value that isn't a model name (a string of at most 200
+   *  characters, no NUL) throws `validation_error`. With neither, `agent_model` is left
+   *  out of the request. */
   agentModel?: string;
   frameworks?: string[];
   controlIds?: string[];
   /** GovernedAgent slug or UUID — binds the run to the AGP agent (TRUS-1640). */
   governedAgent?: string;
   triggerSource?: string;
+}
+
+/** The caller's `agentModel`: undefined when not given (absent, null or blank), else a
+ *  usable model name. Anything else is a caller bug, so it throws rather than being
+ *  dropped quietly (as `decide()` does for bad input). The message never repeats the
+ *  value. Recorded data stays lenient: an unusable trace `agent_model` is ignored. */
+function explicitModel(v: unknown): string | undefined {
+  if (v == null || (typeof v === "string" && nonBlank(v) === undefined)) return undefined;
+  const m = modelName(v);
+  if (m === undefined) {
+    throw new TrustModelError(
+      "agentic.evaluate(): `agentModel` must be a model name of at most 200 characters, with no NUL",
+      { code: "validation_error" },
+    );
+  }
+  return m;
 }
 
 export class AgenticEndpoint {
@@ -48,7 +65,7 @@ export class AgenticEndpoint {
     // TRUS-2274: the server copies agent_model from an inline trace's root, but not on the
     // upload (file_path) path, so send it top-level too. Only this top-level copy is
     // filtered; the trace is sent as the caller gave it.
-    const agentModel = modelName(params.agentModel) ?? modelName(root?.agent_model);
+    const agentModel = explicitModel(params.agentModel) ?? modelName(root?.agent_model);
     if (!goal) throw new Error("A `goal` is required (pass it, or include it in the trace).");
 
     const meta: Record<string, unknown> = {

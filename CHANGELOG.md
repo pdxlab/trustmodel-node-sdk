@@ -17,20 +17,23 @@ Intended release: **0.4.0** (behaviour changes below).
 ### Fixed
 - `trustmodel eval-agent` sends the model the agent ran on as `agent_model`, so an
   evaluation's **Model** shows it on the console result page (instead of "—") and in the
-  PDF report (TRUS-2274). It is read from the recording: the start line (`model`, or
-  `opts.model`), else the Claude Agent SDK `system`/`init` message, else the first
-  assistant message; the first of each kind wins. Only a usable model name counts: a
-  non-blank string of at most 200 characters with no NUL. Anything else is ignored, and
-  an unusable `agent_model` in a `--trace` file is dropped rather than sent.
+  PDF report (TRUS-2274). It is read from the recording: the model the API reported
+  serving (the first assistant message), else the Claude Agent SDK `system`/`init`
+  message, else the start line (`model`, or `opts.model`); the first of each kind wins.
+  The served model comes first because the telemetry path records the same, and a
+  configured alias would hide a silent model upgrade. Only a usable model name counts: a
+  non-blank string of at most 200 characters with no NUL. Anything else in a recording
+  is ignored, and an unusable `agent_model` in a `--trace` file is dropped, not sent.
 - `agentic.evaluate()` sends the trace's `agent_model` as the top-level field when
   `agentModel` isn't passed, as it already did for `goal`, `name` and `agent_framework`.
-  The server reads it from an inline trace itself, but not on the upload path. An
-  unusable `agentModel` (blank, not a string, over 200 characters) counts as not given;
-  with no model at all `agent_model` is left out. The trace is sent as given (TRUS-2274).
-- `eval-agent` escapes control characters in what it prints from a file or an error: the
-  recording's file name, framework and model in the summary, and error messages and
-  details (as `?`), and the `--dry-run` trace (as `\uXXXX`). A crafted file can no longer
-  send escape sequences to the terminal through them.
+  The server reads it from an inline trace itself, but not on the upload path. A blank
+  `agentModel` counts as not given; with no model at all `agent_model` is left out. The
+  trace is sent as given (TRUS-2274).
+- `eval-agent` escapes control characters in what it prints from a file, the server or an
+  error: the recording's file name, framework and model; the run id, status, score,
+  grade, dimension names and summary (written by an LLM judge that read the trace);
+  error messages and details (all as `?`); and the `--dry-run` trace (as `\uXXXX`). A
+  crafted file can no longer send escape sequences to the terminal through them.
 - `agp.decide()` sends Aurora's request fields (`action_type`, `action_payload`,
   `subject_id`) instead of the Edge ones, which Aurora rejected with
   `400 {"action_type": ["This field is required."]}` (TRUS-1856).
@@ -64,6 +67,12 @@ Intended release: **0.4.0** (behaviour changes below).
   back as `"audit"`, so callers that allow-list `"allow"` blocked every audited call.
 
 ### Changed — check these before upgrading
+- **`agentic.evaluate()` throws `TrustModelError` `validation_error` for an unusable
+  `agentModel`**: not a string, over 200 characters, or containing NUL. Blank and `null`
+  still count as not given. Before, any value was sent as-is. The message never repeats
+  the value (TRUS-2274).
+- **`trustmodel eval-agent --model`** without a usable name after it, or in the
+  `--model=<name>` form, now exits 1 instead of being ignored (TRUS-2274).
 - **Edge-only clients with `failMode: "open"` now get real Edge decisions, including
   `deny`.** Before, every call returned allow without contacting Edge.
 - **`failMode: "open"` with an API key** returns Aurora's decision during an Edge outage,

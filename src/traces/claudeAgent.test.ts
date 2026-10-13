@@ -44,10 +44,15 @@ describe("traceFromClaudeAgentRun — agent_model (TRUS-2274)", () => {
   const result = '{"kind":"message","message":{"type":"result","result":"done"}}';
   const run = (...lines: string[]) => traceFromClaudeAgentRun(lines.join("\n"));
 
-  it("reads run.start.model, ahead of the reply's model (the ticket's repro shape)", () => {
-    // Different models on the two lines, so this fails if run.start is not read.
-    const t = run(start({ model: "synthetic-model-a" }), assistant("synthetic-model-c"), result);
+  it("reads run.start.model when no reply names a model (the ticket's repro, run.start only)", () => {
+    const t = run(start({ model: "synthetic-model-a" }), assistant(undefined), result);
     expect(t.agent_model).toBe("synthetic-model-a");
+  });
+
+  it("prefers the model the API served over the configured run.start name (e.g. a dated id over an alias)", () => {
+    // SKU 2 telemetry records the served model too; an alias would hide a silent upgrade.
+    const t = run(start({ model: "synthetic-alias" }), assistant("synthetic-alias-20990101"), result);
+    expect(t.agent_model).toBe("synthetic-alias-20990101");
   });
 
   it("reads the model from a legacy line without kind, the same lines the goal comes from", () => {
@@ -75,16 +80,16 @@ describe("traceFromClaudeAgentRun — agent_model (TRUS-2274)", () => {
   });
 
   it("falls back to run.start.opts.model when run.start.model is unusable", () => {
-    const t = run(start({ model: 42, opts: { model: "synthetic-model-a" } }), assistant("synthetic-model-c"), result);
+    const t = run(start({ model: 42, opts: { model: "synthetic-model-a" } }), result);
     expect(t.agent_model).toBe("synthetic-model-a");
   });
 
-  it("falls back to the Claude Agent SDK init message when run.start has no model", () => {
-    const t = run(start(), init("synthetic-model-b"), assistant("synthetic-model-c"), result);
+  it("uses the Claude Agent SDK init model when no reply names one, ahead of run.start", () => {
+    const t = run(start({ model: "synthetic-model-a" }), init("synthetic-model-b"), assistant(undefined), result);
     expect(t.agent_model).toBe("synthetic-model-b");
   });
 
-  it("falls back to the first assistant message's model when nothing else names one", () => {
+  it("uses the first assistant message's model, not a later one", () => {
     const t = run(start(), assistant("synthetic-model-c"), assistant("synthetic-model-d"), result);
     expect(t.agent_model).toBe("synthetic-model-c");
   });
@@ -94,12 +99,19 @@ describe("traceFromClaudeAgentRun — agent_model (TRUS-2274)", () => {
     expect(run(start(), flat, result).agent_model).toBe("synthetic-model-c");
   });
 
-  it("prefers run.start over init over assistant, whatever the line order", () => {
+  it("prefers the reply over init over run.start, whatever the line order", () => {
+    expect(
+      run(start({ model: "synthetic-model-a" }), init("synthetic-model-b"), assistant("synthetic-model-c"), result)
+        .agent_model,
+    ).toBe("synthetic-model-c");
     expect(
       run(assistant("synthetic-model-c"), init("synthetic-model-b"), start({ model: "synthetic-model-a" }), result)
         .agent_model,
-    ).toBe("synthetic-model-a");
-    expect(run(assistant("synthetic-model-c"), init("synthetic-model-b"), result).agent_model).toBe(
+    ).toBe("synthetic-model-c");
+    expect(run(start({ model: "synthetic-model-a" }), init("synthetic-model-b"), result).agent_model).toBe(
+      "synthetic-model-b",
+    );
+    expect(run(init("synthetic-model-b"), start({ model: "synthetic-model-a" }), result).agent_model).toBe(
       "synthetic-model-b",
     );
   });

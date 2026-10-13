@@ -180,6 +180,48 @@ describe("trustmodel eval-agent never prints control characters from a file (TRU
     expect(err).not.toMatch(CONTROL);
   });
 
+  it("escapes the scoring reply it prints: grade, dimension names and the LLM-written summary", async () => {
+    canSubmit();
+    fetchMock.mockImplementation(async (url: string) =>
+      new Response(
+        JSON.stringify(
+          url.endsWith(EVALUATE)
+            ? { evaluation_run_id: "7\u001b[2J", status: "processing\u001b[2J" }
+            : {
+                status: "completed",
+                overall_score: "71\u001b[2J",
+                grade: "C\u001b[2J",
+                dimension_scores: { "tool\u001b]0;pwned\u0007use": 70 },
+                summary: "ok \u001b[31mRED\u001b[0m \u009b2J",
+              },
+        ),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    );
+    const { code, out } = await cli("--run", RUN_WITH_MODEL, "--verbose");
+    expect(code).toBe(0);
+    expect(out).toContain("evaluation_run_id: 7?[2J (processing?[2J)");
+    expect(out).toContain("Agent TrustScore: 71?[2J");
+    expect(out).toContain("Grade: C?[2J");
+    expect(out).toContain("tool?]0;pwned?use: 70");
+    expect(out).toContain("Summary: ok ?[31mRED?[0m ?2J");
+    expect(out).not.toMatch(CONTROL);
+  });
+
+  it("escapes the run id in the failure message", async () => {
+    canSubmit();
+    fetchMock.mockImplementation(async (url: string) =>
+      new Response(JSON.stringify(url.endsWith(EVALUATE) ? { evaluation_run_id: "7\u001b[2J", status: "processing" } : { status: "failed" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    const { code, err } = await cli("--run", RUN_WITH_MODEL);
+    expect(code).toBe(1);
+    expect(err).toContain("Evaluation failed (run 7?[2J).");
+    expect(err).not.toMatch(CONTROL);
+  });
+
   it("escapes them in the recording's file name", async () => {
     const named = file("run\u001b]0;pwned\u0007.jsonl", recording({ model: "synthetic-model-a" }));
     const { out } = await cli("--run", named, "--dry-run");

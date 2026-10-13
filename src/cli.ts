@@ -41,7 +41,9 @@ Options:
 Env: TRUSTMODEL_API_KEY (required unless --dry-run), TRUSTMODEL_GOVERNED_AGENT,
      TRUSTMODEL_BASE_URL, TRUSTMODEL_ORGANIZATION_ID.`;
 
-/** Print a per-dimension breakdown from whatever shape the result carries (defensive). */
+/** Print a per-dimension breakdown from whatever shape the result carries (defensive).
+ *  Every value comes from the server, and the summary is written by an LLM judge that
+ *  read the trace, so all of it goes through printable() (TRUS-2274). */
 function printBreakdown(res: Record<string, any>): void {
   const cats =
     res.category_scores ?? res.categories ?? res.dimension_scores ?? res.scores ?? res.dimensions;
@@ -53,7 +55,7 @@ function printBreakdown(res: Record<string, any>): void {
       console.log("   Dimensions:");
       for (const [k, v] of entries) {
         const val = v && typeof v === "object" ? (v as any).score ?? JSON.stringify(v) : v;
-        console.log(`     • ${k}: ${val}`);
+        console.log(`     • ${printable(String(k))}: ${printable(String(val))}`);
       }
     }
   }
@@ -63,7 +65,7 @@ function printBreakdown(res: Record<string, any>): void {
       typeof raw === "string"
         ? raw
         : (raw.text ?? raw.overall ?? raw.summary ?? raw.content ?? JSON.stringify(raw));
-    console.log(`   Summary: ${String(summary).slice(0, 800)}`);
+    console.log(`   Summary: ${printable(String(summary).slice(0, 800))}`);
   }
 }
 
@@ -138,7 +140,7 @@ async function evalAgent(): Promise<number> {
   // agent_model travels on the trace; evaluate() sends it as the top-level field too.
   const run = await tm.agentic.evaluate({ trace, agentFramework: framework, governedAgent: agent });
   const id = run.evaluation_run_id;
-  console.log(`  ✓ evaluation_run_id: ${id} (${run.status})`);
+  console.log(`  ✓ evaluation_run_id: ${printable(String(id))} (${printable(String(run.status))})`);
 
   console.log("─── Scoring ───");
   const started = Date.now();
@@ -152,14 +154,14 @@ async function evalAgent(): Promise<number> {
     const status = res.status ?? res.latest_evaluation?.status;
     if (status === "completed" || status === "COMPLETED") {
       const score = res.overall_score ?? res.latest_evaluation?.overall_score;
-      console.log(`\n✅ Agent TrustScore: ${score}`);
-      if (res.grade) console.log(`   Grade: ${res.grade}`);
+      console.log(`\n✅ Agent TrustScore: ${printable(String(score))}`);
+      if (res.grade) console.log(`   Grade: ${printable(String(res.grade))}`);
       if (agent) console.log(`   Attached to the AGP fleet for "${agent}".`);
       if (has("verbose")) printBreakdown(res);
       return 0;
     }
     if (status === "failed" || status === "FAILED") {
-      console.error(`\nEvaluation failed (run ${id}).`);
+      console.error(`\nEvaluation failed (run ${printable(String(id))}).`);
       return 1;
     }
     process.stdout.write(".");

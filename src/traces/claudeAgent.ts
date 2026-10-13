@@ -18,9 +18,9 @@ export function traceFromClaudeAgentRun(jsonl: string): AgenticTrace {
   // TRUS-2274: the model the run used. A recording can name it in three places; the
   // first one found in each is kept, and they are ranked after the loop, so line order
   // doesn't matter. The file is untrusted input: only a usable name counts (modelName).
-  let startModel: string | undefined; // recorder's run.start line
-  let initModel: string | undefined; // Claude Agent SDK system/init message
-  let assistantModel: string | undefined; // first assistant message (the API reply)
+  let assistantModel: string | undefined; // first assistant message: the model the API served
+  let initModel: string | undefined; // Claude Agent SDK system/init message: the session model
+  let startModel: string | undefined; // recorder's run.start line: the configured name
 
   for (const line of jsonl.split("\n")) {
     if (!line.trim()) continue;
@@ -81,9 +81,10 @@ export function traceFromClaudeAgentRun(jsonl: string): AgenticTrace {
     if (lastThought) steps.push({ step_type: "final_answer", content: lastThought.content });
   }
 
-  // The run.start line is what the recorder was configured with; init is what the SDK
-  // resolved; the assistant message is what the API reported. Absent if none names one.
-  const agentModel = startModel ?? initModel ?? assistantModel;
+  // The model the API reported serving wins: the telemetry path (SKU 2) records the same,
+  // and a configured alias would hide a silent model upgrade from drift detection. The
+  // init and run.start names cover a run that ended before any reply. Absent if none.
+  const agentModel = assistantModel ?? initModel ?? startModel;
   return {
     goal: goal || "Agent conversation",
     name: "Agent run",

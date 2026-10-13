@@ -3,6 +3,7 @@ import { AgenticEndpoint } from "./agentic.js";
 import { HttpTransport } from "../http.js";
 import { resolveConfig } from "../config.js";
 import type { AgenticTrace } from "../types.js";
+import { TrustModelError } from "../errors.js";
 
 // All data synthetic. No network: global fetch is stubbed per test.
 const BASE = "https://aurora.test";
@@ -64,10 +65,9 @@ describe("agentic.evaluate() — agent_model (TRUS-2274)", () => {
   it.each([
     ["empty", ""],
     ["whitespace", "   "],
-    ["over 200 characters", "m".repeat(201)],
-    ["a string with NUL", "synthetic\u0000model"],
+    ["null", null],
   ])("treats a %s agentModel as not given and falls back to the trace", async (_label, blank) => {
-    await agentic().evaluate({ trace: trace({ agent_model: "synthetic-model-a" }), agentModel: blank });
+    await agentic().evaluate({ trace: trace({ agent_model: "synthetic-model-a" }), agentModel: blank as never });
     expect(evaluateBodies()[0].agent_model).toBe("synthetic-model-a");
   });
 
@@ -79,6 +79,22 @@ describe("agentic.evaluate() — agent_model (TRUS-2274)", () => {
     expect(given).toEqual(snapshot); // not mutated
     expect((body.trace as AgenticTrace).agent_model).toBe("  synthetic-model-a  ");
     expect(body.agent_model).toBe("synthetic-model-a");
+  });
+
+  it.each([
+    ["over 200 characters", "m".repeat(201)],
+    ["a string with NUL", "synthetic\u0000model"],
+    ["a string with an unpaired surrogate", "synthetic\uD800model"],
+    ["a number", 42],
+    ["an object", { name: "synthetic-model-b" }],
+  ])("rejects an explicit agentModel that is %s with validation_error, before any request", async (_label, bad) => {
+    const err = await agentic()
+      .evaluate({ trace: trace({ agent_model: "synthetic-model-a" }), agentModel: bad as never })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(TrustModelError);
+    expect(err).toMatchObject({ code: "validation_error" });
+    expect((err as Error).message).not.toContain("synthetic");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("trims the model it sends", async () => {
