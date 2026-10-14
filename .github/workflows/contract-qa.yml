@@ -1,0 +1,49 @@
+name: QA contract check
+
+# TRUS-2300: nightly, the SDK at main against the real QA API, so server drift the
+# unit-test fixtures can't see is caught within a day. Synthetic QA org only;
+# contract/qa-check.mjs refuses any host outside .pdxqa.com.
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: contract-qa
+  cancel-in-progress: false
+
+jobs:
+  contract-qa:
+    runs-on: ubuntu-latest
+    # Holds the QA key; limited to main.
+    environment: qa-contract
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.12.0"
+      - name: Install
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Contract check against QA
+        env:
+          TRUSTMODEL_CONTRACT_BASE_URL: ${{ vars.TRUSTMODEL_CONTRACT_BASE_URL }}
+          TRUSTMODEL_CONTRACT_EVAL_MODEL: ${{ vars.TRUSTMODEL_CONTRACT_EVAL_MODEL }}
+          TRUSTMODEL_CONTRACT_EVAL_VENDOR: ${{ vars.TRUSTMODEL_CONTRACT_EVAL_VENDOR }}
+          TRUSTMODEL_CONTRACT_EVAL_CATEGORY: ${{ vars.TRUSTMODEL_CONTRACT_EVAL_CATEGORY }}
+          TRUSTMODEL_CONTRACT_API_KEY: ${{ secrets.TRUSTMODEL_CONTRACT_API_KEY }}
+          TRUSTMODEL_CONTRACT_ORG_ID: ${{ secrets.TRUSTMODEL_CONTRACT_ORG_ID }}
+        run: node contract/qa-check.mjs
+      - name: Alert #pdx-nonprod-app-alerts
+        if: failure() && github.event_name == 'schedule'
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SDK_CONTRACT_SLACK_WEBHOOK }}
+          TEXT: ":red_circle: Node SDK QA contract check failed on main: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          jq -n --arg text "$TEXT" '{text: $text}' |
+            curl -fsS -X POST -H 'Content-Type: application/json' --data @- "$SLACK_WEBHOOK"
