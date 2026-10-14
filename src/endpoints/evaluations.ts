@@ -41,7 +41,7 @@ export class EvaluationsEndpoint {
   }
 
   /** Fetch an evaluation run by id. A value that isn't a run id throws `validation_error`. */
-  async get(evaluationId: number | string): Promise<Evaluation> {
+  async get(evaluationId: number | string | bigint): Promise<Evaluation> {
     return withRunId(
       await this.http.request<Evaluation>(
         `/sdk/v1/evaluations/${runIdSegment(evaluationId, "evaluations.get()")}/`,

@@ -5,13 +5,16 @@ import { TrustModelError } from "../errors.js";
 /** What the server's `<int:id>` route converter matches. */
 const DIGITS = /^[0-9]+$/;
 
-/** The run id as a URL path segment. Anything the server's `<int:id>` route would not
- *  match throws `validation_error` before a request: `undefined` (what a reply with no
- *  id leaves), `""`, and "." or ".." (path segments `fetch` resolves, to another
- *  endpoint) included. The message never repeats the value. */
+/** The run id as a URL path segment: a primitive the server's `<int:id>` route matches,
+ *  i.e. a non-negative safe integer or bigint, or a string of ASCII digits. Anything else
+ *  throws `validation_error` before a request: `undefined` (what a reply with no id
+ *  leaves), `""`, "." and ".." (path segments `fetch` resolves, to another endpoint), and
+ *  objects, whose `String()` the caller controls. The message never repeats the value. */
 export function runIdSegment(v: unknown, method: string): string {
   const ok =
-    typeof v === "number" ? Number.isSafeInteger(v) && v >= 0 : typeof v === "string" && DIGITS.test(v);
+    typeof v === "number" ? Number.isSafeInteger(v) && v >= 0
+    : typeof v === "bigint" ? v >= 0n
+    : typeof v === "string" && DIGITS.test(v);
   if (ok) return String(v);
   throw new TrustModelError(
     `${method}: \`evaluationId\` must be a run id: a non-negative integer, or a string of digits`,

@@ -56,6 +56,14 @@ describe("evaluations.create(): the run id (TRUS-2304)", () => {
     expect(run.evaluation_run_id).toBe(8);
   });
 
+  it("treats a null evaluation_run_id as not sent, and a null id as no id", async () => {
+    fetchMock.mockResolvedValueOnce(json(201, { id: 7, evaluation_run_id: null, status: "pending" }));
+    fetchMock.mockResolvedValueOnce(json(201, { id: null, status: "pending" }));
+    const tm = evaluations();
+    expect((await tm.create(params)).evaluation_run_id).toBe(7);
+    expect(await tm.create(params)).toStrictEqual({ id: null, status: "pending" });
+  });
+
   it("leaves a reply with no id without one, and get() then refuses it without a request", async () => {
     fetchMock.mockResolvedValueOnce(json(201, { status: "pending" }));
     const tm = evaluations();
@@ -72,6 +80,7 @@ describe("evaluations.create(): the run id (TRUS-2304)", () => {
 });
 
 describe("evaluations.get() (TRUS-2304)", () => {
+  const shifty = { n: 0, toString(): string { return this.n++ ? ".." : "42"; } };
   it("sets evaluation_run_id from the detail reply's id", async () => {
     fetchMock.mockResolvedValueOnce(json(200, { id: 42, status: "completed", overall_score: 88, scores: [] }));
     const run = await evaluations().get(42);
@@ -83,6 +92,7 @@ describe("evaluations.get() (TRUS-2304)", () => {
     ["a digit string", "42", "42"],
     ["zero, which the route accepts", 0, "0"],
     ["the largest safe integer", Number.MAX_SAFE_INTEGER, String(Number.MAX_SAFE_INTEGER)],
+    ["a bigint, as BIGINT database columns return it", 42n, "42"],
   ])("requests the run for %s", async (_label, id, segment) => {
     await evaluations().get(id);
     expect(urls()).toEqual([detail(segment)]);
@@ -110,8 +120,14 @@ describe("evaluations.get() (TRUS-2304)", () => {
     ["NaN", NaN],
     ["Infinity", Infinity],
     ["an unsafe integer", 2 ** 53],
+    ["a negative bigint", -1n],
     ["a boolean", true],
     ["an object", { id: 42 }],
+    // Objects are refused even when String() gives digits: the caller controls String(),
+    // and could return "42" to the check and ".." to the URL.
+    ["an array", [42]],
+    ["a boxed number", new Number(42)],
+    ["an object whose String() changes", shifty],
   ])("throws validation_error for %s, before any request", async (_label, id) => {
     const err = await evaluations().get(id as never).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(TrustModelError);

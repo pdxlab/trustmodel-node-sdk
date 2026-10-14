@@ -76,13 +76,17 @@ Intended release: **0.4.0** (behaviour changes below).
 
 ### Changed — check these before upgrading
 - **`evaluations.get()` and `agentic.get()` throw `TrustModelError` `validation_error`,
-  before any request, for a value that isn't a run id.** A run id is a non-negative
-  safe integer or a string of ASCII digits: what the server's `<int:id>` route accepts.
-  Before, any value went into the URL. Most then got a 404, but `"."` and `".."` are path
-  segments `fetch` resolves, so `get("..")` requested `/sdk/v1/` and `get(".")` the
-  evaluations list. The message never repeats the value. `trustmodel eval-agent` stops
-  with this error when the server's reply has no usable run id, instead of polling for
-  15 minutes (TRUS-2304).
+  before any request, for a value that isn't a run id.** A run id is a primitive the
+  server's `<int:id>` route accepts: a non-negative safe integer or bigint, or a string
+  of ASCII digits (the parameter type now includes `bigint`). Before, any value went
+  into the URL through `String()`. Most then got a 404 (now `validation_error`, with no
+  `status`), but `"."` and `".."` are path segments `fetch` resolves:
+  `evaluations.get("..")` requested `/sdk/v1/`, and `evaluations.get(".")` the
+  organization's whole evaluation list. Arrays and boxed numbers, which `String()`
+  turned into digits, are refused too. The message never repeats the value.
+  `trustmodel eval-agent` stops with this error on its first poll when the server's
+  reply has no usable run id (before: a 404 from `/sdk/v1/agentic/evaluations/undefined/`)
+  (TRUS-2304).
 - **`agentic.evaluate()` throws `TrustModelError` `validation_error` for an unusable
   `agentModel`**: not a string, over 200 characters, or containing NUL. Blank and `null`
   still count as not given. Before, any value was sent as-is. The message never repeats
@@ -160,7 +164,6 @@ Intended release: **0.4.0** (behaviour changes below).
 - **`agent_model` from a trace.** Python 3.9.0's `agentic.evaluate()` sends
   `agent_model` only when the caller passes it; it doesn't read it from the trace file.
   This SDK falls back to the trace's `agent_model` (TRUS-2274).
-
 - **Run ids.** Python 3.9.0's `Evaluation` and `AgenticEvaluationDetail` name the run
   id `id` only, and its `get()` methods put the value into the URL unchecked. This SDK
   sets `evaluation_run_id` as well and checks the value first (TRUS-2304).

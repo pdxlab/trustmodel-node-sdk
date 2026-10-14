@@ -122,7 +122,7 @@ export class AgenticEndpoint {
 
   /** Fetch an agentic evaluation run by id. A value that isn't a run id throws
    *  `validation_error`. */
-  async get(evaluationId: number | string): Promise<AgenticEvaluation> {
+  async get(evaluationId: number | string | bigint): Promise<AgenticEvaluation> {
     return withRunId(
       await this.http.request<AgenticEvaluation>(
         `/sdk/v1/agentic/evaluations/${runIdSegment(evaluationId, "agentic.get()")}/`,

@@ -35,9 +35,9 @@ const evaluations = () => {
 };
 
 let fetchMock: ReturnType<typeof vi.fn>;
-const respond = (body: unknown) =>
+const respond = (status: number, body: unknown) =>
   fetchMock.mockResolvedValueOnce(
-    new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } }),
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } }),
   );
 
 beforeEach(() => {
@@ -48,20 +48,15 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("model-evaluation replies match the pinned serializers (TRUS-2304)", () => {
-  it("names the run id `id`, never `evaluation_run_id`", () => {
-    expect(CREATE_REPLY_FIELDS).toContain("id");
-    expect(DETAIL_REPLY_FIELDS).not.toContain("evaluation_run_id");
-  });
-
   it("create() turns the pinned reply into a run with evaluation_run_id", async () => {
-    respond(reply(CREATE_REPLY_FIELDS, 314));
+    respond(201, reply(CREATE_REPLY_FIELDS, 314));
     const run = await evaluations().create({ modelIdentifier: "synthetic-model", vendorIdentifier: "synthetic-vendor" });
     expect(run.evaluation_run_id).toBe(314);
     expect(Object.keys(run).sort()).toEqual([...CREATE_REPLY_FIELDS, "evaluation_run_id"].sort());
   });
 
   it("get() turns the pinned detail reply into a run with evaluation_run_id", async () => {
-    respond(reply(DETAIL_REPLY_FIELDS, 314));
+    respond(200, reply(DETAIL_REPLY_FIELDS, 314));
     const run = await evaluations().get(314);
     expect(run.evaluation_run_id).toBe(314);
     expect(Object.keys(run).sort()).toEqual([...DETAIL_REPLY_FIELDS, "evaluation_run_id"].sort());

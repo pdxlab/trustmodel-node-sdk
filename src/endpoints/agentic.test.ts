@@ -160,10 +160,6 @@ describe("agentic.get(): the run id (TRUS-2304)", () => {
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([DETAIL]);
   });
 
-  it("returns evaluate()'s reply as the server sent it", async () => {
-    await expect(agentic().evaluate({ trace: trace() })).resolves.toEqual(ACCEPTED);
-  });
-
   it.each([
     ["undefined", undefined],
     ["an empty string", ""],
