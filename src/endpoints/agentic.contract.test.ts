@@ -70,3 +70,34 @@ describe("contract: agentic evaluate body matches AgentTraceUploadSerializer", (
     expect(typeof body.agent_model).toBe("string");
   });
 });
+
+/**
+ * The replies (TRUS-2304), pinned to aurora-gateway `sdk/views.py` at origin/main 87a4d93f
+ * (14 Oct 2026). `SDKAgenticTraceEvaluateView` answers 201 with a literal dict that names
+ * the run id `evaluation_run_id`. `SDKAgenticTraceDetailView` answers with a literal dict
+ * that names it `id`, so get() copies it to `evaluation_run_id`. Neither uses a serializer,
+ * so a change to either dict must update this fixture in the same change.
+ */
+const AGENTIC_EVALUATE_REPLY = ["evaluation_run_id", "status", "message"] as const;
+const AGENTIC_DETAIL_REPLY = [
+  "id", "status", "overall_score", "completion_percentage", "grade", "created_at",
+  "updated_at", "evaluation_config", "scores", "summary", "cost_breakdown",
+  "compliance_frameworks", "compliance_report_url",
+] as const;
+const reply = (fields: readonly string[], id: number) =>
+  Object.fromEntries(fields.map((f) => [f, f === "id" || f === "evaluation_run_id" ? id : null]));
+
+describe("contract: agentic replies (TRUS-2304)", () => {
+  it("evaluate() keeps the pinned reply as sent", async () => {
+    fetchMock.mockResolvedValueOnce(Response.json(reply(AGENTIC_EVALUATE_REPLY, 271), { status: 201 }));
+    const run = await agentic().evaluate({ trace: { goal: "synthetic goal", steps: [] } });
+    expect(run).toEqual(reply(AGENTIC_EVALUATE_REPLY, 271));
+  });
+
+  it("get() turns the pinned detail reply into a run with evaluation_run_id", async () => {
+    fetchMock.mockResolvedValueOnce(Response.json(reply(AGENTIC_DETAIL_REPLY, 271)));
+    const run = await agentic().get(271);
+    expect(run.evaluation_run_id).toBe(271);
+    expect(Object.keys(run).sort()).toEqual([...AGENTIC_DETAIL_REPLY, "evaluation_run_id"].sort());
+  });
+});

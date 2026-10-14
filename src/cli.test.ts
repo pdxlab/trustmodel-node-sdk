@@ -186,7 +186,7 @@ describe("trustmodel eval-agent never prints control characters from a file (TRU
       new Response(
         JSON.stringify(
           url.endsWith(EVALUATE)
-            ? { evaluation_run_id: "7\u001b[2J", status: "processing\u001b[2J" }
+            ? { evaluation_run_id: 7, status: "processing\u001b[2J" }
             : {
                 status: "completed",
                 overall_score: "71\u001b[2J",
@@ -200,7 +200,7 @@ describe("trustmodel eval-agent never prints control characters from a file (TRU
     );
     const { code, out } = await cli("--run", RUN_WITH_MODEL, "--verbose");
     expect(code).toBe(0);
-    expect(out).toContain("evaluation_run_id: 7?[2J (processing?[2J)");
+    expect(out).toContain("evaluation_run_id: 7 (processing?[2J)");
     expect(out).toContain("Agent TrustScore: 71?[2J");
     expect(out).toContain("Grade: C?[2J");
     expect(out).toContain("tool?]0;pwned?use: 70");
@@ -208,7 +208,7 @@ describe("trustmodel eval-agent never prints control characters from a file (TRU
     expect(out).not.toMatch(CONTROL);
   });
 
-  it("escapes the run id in the failure message", async () => {
+  it("escapes a crafted run id where it prints it, then stops instead of polling with it (TRUS-2304)", async () => {
     canSubmit();
     fetchMock.mockImplementation(async (url: string) =>
       new Response(JSON.stringify(url.endsWith(EVALUATE) ? { evaluation_run_id: "7\u001b[2J", status: "processing" } : { status: "failed" }), {
@@ -216,10 +216,12 @@ describe("trustmodel eval-agent never prints control characters from a file (TRU
         headers: { "Content-Type": "application/json" },
       }),
     );
-    const { code, err } = await cli("--run", RUN_WITH_MODEL);
+    const { code, out, err } = await cli("--run", RUN_WITH_MODEL);
     expect(code).toBe(1);
-    expect(err).toContain("Evaluation failed (run 7?[2J).");
-    expect(err).not.toMatch(CONTROL);
+    expect(out).toContain("evaluation_run_id: 7?[2J (processing)");
+    expect(err).toContain("✗ agentic.get(): `evaluationId` must be a run id");
+    expect(fetchMock.mock.calls.filter(([url]) => !String(url).endsWith(EVALUATE))).toEqual([]);
+    expect(out + err).not.toMatch(CONTROL);
   });
 
   it("escapes them in the recording's file name", async () => {

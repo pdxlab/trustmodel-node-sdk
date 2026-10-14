@@ -46,6 +46,7 @@ const run = await tm.evaluations.create({
   modelIdentifier: "gpt-4o",
   vendorIdentifier: "openai",
 });
+const result = await tm.evaluations.get(run.evaluation_run_id); // poll until status is completed
 
 // Agent eval — one call, no upload dance (inline trace)
 const agentRun = await tm.agentic.evaluate({

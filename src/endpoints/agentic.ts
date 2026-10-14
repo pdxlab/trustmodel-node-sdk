@@ -9,6 +9,7 @@ import type { HttpTransport } from "../http.js";
 import type { AgenticEvaluation, AgenticTrace } from "../types.js";
 import { TrustModelError } from "../errors.js";
 import { modelName, nonBlank } from "../text.js";
+import { runIdSegment, withRunId } from "./runId.js";
 
 export interface EvaluateAgentParams {
   /** Inline trace (object or array) — the one-call path. Provide this OR `filePath`. */
@@ -119,10 +120,13 @@ export class AgenticEndpoint {
     return filePath;
   }
 
-  /** Fetch an agentic evaluation run by id. */
+  /** Fetch an agentic evaluation run by id. A value that isn't a run id throws
+   *  `validation_error`. */
   async get(evaluationId: number | string): Promise<AgenticEvaluation> {
-    return this.http.request<AgenticEvaluation>(
-      `/sdk/v1/agentic/evaluations/${encodeURIComponent(String(evaluationId))}/`,
+    return withRunId(
+      await this.http.request<AgenticEvaluation>(
+        `/sdk/v1/agentic/evaluations/${runIdSegment(evaluationId, "agentic.get()")}/`,
+      ),
     );
   }
 }

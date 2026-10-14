@@ -15,6 +15,14 @@ Intended release: **0.4.0** (behaviour changes below).
   and `--dry-run` shows `agent_model` in the trace (TRUS-2274).
 
 ### Fixed
+- `evaluations.create()` and `evaluations.get()` set `evaluation_run_id` from the
+  server's `id`, so `evaluations.get(run.evaluation_run_id)` reaches the run. Before, the
+  field the types promised was never set, and the follow-up requested
+  `/sdk/v1/evaluations/undefined/` and got a 404 after the evaluation had started.
+  `id` is kept, and an `evaluation_run_id` the server sends is never overwritten.
+  `agentic.get()` does the same: its reply names the run id `id`, while
+  `agentic.evaluate()`'s names it `evaluation_run_id` and is returned as sent
+  (TRUS-2304).
 - `trustmodel eval-agent` sends the model the agent ran on as `agent_model`, so an
   evaluation's **Model** shows it on the console result page (instead of "—") and in the
   PDF report (TRUS-2274). It is read from the recording: the model the API reported
@@ -67,6 +75,14 @@ Intended release: **0.4.0** (behaviour changes below).
   back as `"audit"`, so callers that allow-list `"allow"` blocked every audited call.
 
 ### Changed — check these before upgrading
+- **`evaluations.get()` and `agentic.get()` throw `TrustModelError` `validation_error`,
+  before any request, for a value that isn't a run id.** A run id is a non-negative
+  safe integer or a string of ASCII digits: what the server's `<int:id>` route accepts.
+  Before, any value went into the URL. Most then got a 404, but `"."` and `".."` are path
+  segments `fetch` resolves, so `get("..")` requested `/sdk/v1/` and `get(".")` the
+  evaluations list. The message never repeats the value. `trustmodel eval-agent` stops
+  with this error when the server's reply has no usable run id, instead of polling for
+  15 minutes (TRUS-2304).
 - **`agentic.evaluate()` throws `TrustModelError` `validation_error` for an unusable
   `agentModel`**: not a string, over 200 characters, or containing NUL. Blank and `null`
   still count as not given. Before, any value was sent as-is. The message never repeats
@@ -144,6 +160,10 @@ Intended release: **0.4.0** (behaviour changes below).
 - **`agent_model` from a trace.** Python 3.9.0's `agentic.evaluate()` sends
   `agent_model` only when the caller passes it; it doesn't read it from the trace file.
   This SDK falls back to the trace's `agent_model` (TRUS-2274).
+
+- **Run ids.** Python 3.9.0's `Evaluation` and `AgenticEvaluationDetail` name the run
+  id `id` only, and its `get()` methods put the value into the URL unchecked. This SDK
+  sets `evaluation_run_id` as well and checks the value first (TRUS-2304).
 
 ## [0.3.4]
 
