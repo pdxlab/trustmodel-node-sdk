@@ -98,7 +98,10 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
   describe("a failed export is put back once (TRUS-2299)", () => {
     // All data synthetic. fetch is stubbed; nothing leaves the process.
     const telemetry = (maxBufferedSpans = 100) =>
-      autoInit({ apiKey: "tm-test", agentId: "synthetic-agent", domain: "general_ai", flushIntervalMs: 0, maxBufferedSpans });
+      autoInit({
+        apiKey: "tm-test", agentId: "synthetic-agent", domain: "general_ai",
+        baseUrl: "https://otel.invalid", flushIntervalMs: 0, maxBufferedSpans,
+      });
     const exportedNames = (call: unknown[]) =>
       JSON.parse((call[1] as RequestInit).body as string).resourceSpans[0].scopeSpans[0].spans.map(
         (s: { name: string }) => s.name,
@@ -112,12 +115,13 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
       await tm.span("b", () => 2);
       await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: 500 });
       await tm.flush();
-      expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a", "b"]);
       await tm.shutdown();
+      // Delivered once, so nothing is left for shutdown() to send.
+      expect(fetchMock).toHaveBeenCalledTimes(2);
     });
 
-    it("after two HTTP failures in a row, still once", async () => {
+    it("puts the batch back once on every failed retry, not only the first", async () => {
       const fetchMock = vi
         .spyOn(globalThis, "fetch")
         .mockResolvedValueOnce(status(503))
@@ -145,11 +149,15 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
       await tm.flush();
       expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a", "b"]);
       await tm.shutdown();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
     });
 
     it("keeps the cap: a failed batch goes back ahead of newer spans, and only maxBufferedSpans are kept", async () => {
-      // As OTel's batch span processor does when its queue is full, the newest spans are
-      // the ones dropped. Spans c and d arrive while the failing export is in flight.
+      // Pins the existing policy (one export in flight) so it can't change by accident: the
+      // failed batch goes back ahead of spans recorded meanwhile, and the newest are dropped
+      // at the cap. OTel's BatchSpanProcessor differs: it drops a failed batch and never
+      // evicts a queued span. TRUS-2345 decides which to follow. Spans c and d arrive while
+      // the failing export is in flight.
       let fail!: (r: Response) => void;
       const fetchMock = vi
         .spyOn(globalThis, "fetch")
