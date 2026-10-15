@@ -32,6 +32,42 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+describe("evaluations.create(): the request (TRUS-2304)", () => {
+  const sent = () => {
+    const [url, init] = fetchMock.mock.calls[0];
+    return { url, method: init.method, body: JSON.parse(init.body as string) as Record<string, unknown> };
+  };
+
+  it("POSTs the required fields, with trigger_source \"sdk\" by default", async () => {
+    await evaluations().create(params);
+    expect(sent()).toStrictEqual({
+      url: CREATE,
+      method: "POST",
+      body: { model_identifier: "synthetic-model", vendor_identifier: "synthetic-vendor", trigger_source: "sdk" },
+    });
+  });
+
+  it("sends each option under its server field name", async () => {
+    await evaluations().create({
+      ...params,
+      apiKey: "synthetic-model-key",
+      categories: ["synthetic-category"],
+      modelConfigName: "synthetic config",
+      systemPrompt: "synthetic system prompt",
+      triggerSource: "ci",
+    });
+    expect(sent().body).toStrictEqual({
+      model_identifier: "synthetic-model",
+      vendor_identifier: "synthetic-vendor",
+      api_key: "synthetic-model-key",
+      categories: ["synthetic-category"],
+      model_config_name: "synthetic config",
+      system_prompt: "synthetic system prompt",
+      trigger_source: "ci",
+    });
+  });
+});
+
 describe("evaluations.create(): the run id (TRUS-2304)", () => {
   it("sets evaluation_run_id from the server's id, and keeps id", async () => {
     const run = await evaluations().create(params);
