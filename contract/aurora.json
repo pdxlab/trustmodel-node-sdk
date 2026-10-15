@@ -1,0 +1,27 @@
+{
+  "sdk": "@trustmodel/sdk (Node)",
+  "about": "What this SDK sends to and reads from aurora-gateway, per operation. src/agp/aurora-contract.test.ts pins it to the SDK; aurora-gateway's scripts/sdk_contract_diff.py checks it against the server's schema (TRUS-2303). Change both sides together.",
+  "operations": [
+    {
+      "operation": "POST /api/v1/guardrails/check",
+      "sends": {
+        "always": ["agent_id", "action_type", "action_payload"],
+        "sometimes": ["subject_id", "policy_name"]
+      },
+      "reads": {
+        "200": [
+          "decision",
+          "policy_action",
+          "policy_id",
+          "reason",
+          "trust_score",
+          "latency_ms",
+          "evidence.rule_id",
+          "evidence.redactions",
+          "evidence.enforcement_mode",
+          "evidence.would_be_decision"
+        ]
+      }
+    }
+  ]
+}
