@@ -154,14 +154,16 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
         body: JSON.stringify(payload),
       });
       if (!res.ok) {
-        // Put the batch back so the next flush retries (bounded by maxBuffered).
-        buffer = batch.concat(buffer).slice(0, maxBuffered);
         throw new TrustModelError(`OTLP export failed: ${res.status} ${res.statusText}`, {
           status: res.status,
           code: "otlp_export_failed",
         });
       }
     } catch (err) {
+      // Put the batch back once so the next flush retries it, ahead of newer spans and
+      // bounded by maxBuffered. Only here: the !res.ok branch used to do it too, so every
+      // failed HTTP export doubled the batch and the next flush sent each span twice
+      // (TRUS-2299).
       buffer = batch.concat(buffer).slice(0, maxBuffered);
       if (err instanceof TrustModelError) throw err;
       throw new TrustModelError(`OTLP export error: network error (${networkFailureSummary(err)})`, {
