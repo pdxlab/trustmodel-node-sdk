@@ -153,11 +153,11 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
     });
 
     it("keeps the cap: a failed batch goes back ahead of newer spans, and only maxBufferedSpans are kept", async () => {
-      // Pins the existing policy (one export in flight) so it can't change by accident: the
-      // failed batch goes back ahead of spans recorded meanwhile, and the newest are dropped
-      // at the cap. OTel's BatchSpanProcessor differs: it drops a failed batch and never
-      // evicts a queued span. TRUS-2345 decides which to follow. Spans c and d arrive while
-      // the failing export is in flight.
+      // Pins the existing policy so it can't change by accident. With one export in flight
+      // (exports can overlap; TRUS-2345), the failed batch goes back ahead of spans recorded
+      // meanwhile, and the newest are dropped at the cap. OTel's BatchSpanProcessor differs:
+      // it drops a failed batch and never evicts a queued span; TRUS-2345 decides which to
+      // follow. Spans c and d arrive while the failing export is in flight.
       let fail!: (r: Response) => void;
       const fetchMock = vi
         .spyOn(globalThis, "fetch")
