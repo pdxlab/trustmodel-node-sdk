@@ -154,14 +154,14 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
         body: JSON.stringify(payload),
       });
       if (!res.ok) {
-        // Put the batch back so the next flush retries (bounded by maxBuffered).
-        buffer = batch.concat(buffer).slice(0, maxBuffered);
         throw new TrustModelError(`OTLP export failed: ${res.status} ${res.statusText}`, {
           status: res.status,
           code: "otlp_export_failed",
         });
       }
     } catch (err) {
+      // The only put-back: the !res.ok throw lands here, so a second put-back there
+      // doubled the batch (TRUS-2299).
       buffer = batch.concat(buffer).slice(0, maxBuffered);
       if (err instanceof TrustModelError) throw err;
       throw new TrustModelError(`OTLP export error: network error (${networkFailureSummary(err)})`, {

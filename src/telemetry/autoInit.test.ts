@@ -94,4 +94,86 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
     await tm.flush();
     await tm.shutdown();
   });
+
+  describe("a failed export is put back once (TRUS-2299)", () => {
+    // All data synthetic. fetch is stubbed; nothing leaves the process.
+    const telemetry = (maxBufferedSpans = 100) =>
+      autoInit({
+        apiKey: "tm-test", agentId: "synthetic-agent", domain: "general_ai",
+        baseUrl: "https://otel.invalid", flushIntervalMs: 0, maxBufferedSpans,
+      });
+    const exportedNames = (call: unknown[]) =>
+      JSON.parse((call[1] as RequestInit).body as string).resourceSpans[0].scopeSpans[0].spans.map(
+        (s: { name: string }) => s.name,
+      );
+    const status = (code: number) => new Response(null, { status: code });
+
+    it("after an HTTP failure, the next export carries each span once", async () => {
+      const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status(500)).mockResolvedValue(status(200));
+      const tm = telemetry();
+      await tm.span("a", () => 1);
+      await tm.span("b", () => 2);
+      await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: 500 });
+      await tm.flush();
+      expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a", "b"]);
+      await tm.shutdown();
+      // Delivered once, so nothing is left for shutdown() to send.
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("puts the batch back once on every failed retry, not only the first", async () => {
+      const fetchMock = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(status(503))
+        .mockResolvedValueOnce(status(500))
+        .mockResolvedValue(status(200));
+      const tm = telemetry();
+      await tm.span("a", () => 1);
+      await tm.span("b", () => 2);
+      await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: 503 });
+      await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: 500 });
+      await tm.flush();
+      expect(exportedNames(fetchMock.mock.calls[2])).toEqual(["a", "b"]);
+      await tm.shutdown();
+    });
+
+    it("after a network failure, the next export carries each span once (regression)", async () => {
+      const fetchMock = vi
+        .spyOn(globalThis, "fetch")
+        .mockRejectedValueOnce(Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } }))
+        .mockResolvedValue(status(200));
+      const tm = telemetry();
+      await tm.span("a", () => 1);
+      await tm.span("b", () => 2);
+      await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_network_error" });
+      await tm.flush();
+      expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a", "b"]);
+      await tm.shutdown();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps the cap: a failed batch goes back ahead of newer spans, and only maxBufferedSpans are kept", async () => {
+      // Pins the existing policy so it can't change by accident. With one export in flight
+      // (exports can overlap; TRUS-2345), the failed batch goes back ahead of spans recorded
+      // meanwhile, and the newest are dropped at the cap. OTel's BatchSpanProcessor differs:
+      // it drops a failed batch and never evicts a queued span; TRUS-2345 decides which to
+      // follow. Spans c and d arrive while the failing export is in flight.
+      let fail!: (r: Response) => void;
+      const fetchMock = vi
+        .spyOn(globalThis, "fetch")
+        .mockImplementationOnce(() => new Promise<Response>((resolve) => (fail = resolve)))
+        .mockResolvedValue(status(200));
+      const tm = telemetry(3);
+      await tm.span("a", () => 1);
+      await tm.span("b", () => 2);
+      const failing = tm.flush();
+      await tm.span("c", () => 3);
+      await tm.span("d", () => 4);
+      fail(status(500));
+      await expect(failing).rejects.toMatchObject({ code: "otlp_export_failed" });
+      await tm.flush();
+      expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a", "b", "c"]);
+      await tm.shutdown();
+    });
+  });
 });

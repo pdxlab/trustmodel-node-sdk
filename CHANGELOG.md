@@ -65,6 +65,11 @@ Intended release: **0.4.0** (behaviour changes below).
 - An Edge `verdict: "audit"` (an audited permit, TRUS-2158) is returned as
   `verdict: "allow"`, `policy_action: "audit"`, as the Python SDK does. Before, it came
   back as `"audit"`, so callers that allow-list `"allow"` blocked every audited call.
+- `autoInit()` puts a failed OTLP export back in its buffer once. Before, an HTTP error
+  (a non-2xx response) put the batch back twice, so the next successful flush sent every
+  span in it twice, and each further failure doubled the copies again, up to
+  `maxBufferedSpans`. The copies also pushed newer spans out of the buffer, so those
+  were never sent. A network error was already put back once (TRUS-2299).
 
 ### Changed — check these before upgrading
 - **`agentic.evaluate()` throws `TrustModelError` `validation_error` for an unusable
