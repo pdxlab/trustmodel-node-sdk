@@ -95,85 +95,350 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
     await tm.shutdown();
   });
 
-  describe("a failed export is put back once (TRUS-2299)", () => {
-    // All data synthetic. fetch is stubbed; nothing leaves the process.
-    const telemetry = (maxBufferedSpans = 100) =>
+  describe("export failures (TRUS-2299, TRUS-2345)", () => {
+    // All data synthetic. fetch is stubbed; nothing leaves the process. The clock is fake
+    // (Date only), so back-off and Retry-After are deterministic.
+    type Drop = { count: number; reason: string; status?: number };
+    let drops: Drop[];
+    let warn: ReturnType<typeof vi.spyOn>;
+    const telemetry = (maxBufferedSpans = 100, withOnDrop = true) =>
       autoInit({
         apiKey: "tm-test", agentId: "synthetic-agent", domain: "general_ai",
         baseUrl: "https://otel.invalid", flushIntervalMs: 0, maxBufferedSpans,
+        ...(withOnDrop ? { onDrop: (d: Drop) => void drops.push(d) } : {}),
       });
     const exportedNames = (call: unknown[]) =>
       JSON.parse((call[1] as RequestInit).body as string).resourceSpans[0].scopeSpans[0].spans.map(
         (s: { name: string }) => s.name,
       );
-    const status = (code: number) => new Response(null, { status: code });
+    const status = (code: number, headers: Record<string, string> = {}) =>
+      new Response(null, { status: code, headers });
+    const later = (ms = 10_000) => vi.setSystemTime(Date.now() + ms);
+    const held = () => {
+      let settle!: (r: Response) => void;
+      const promise = new Promise<Response>((resolve) => (settle = resolve));
+      return { promise, settle };
+    };
 
-    it("after an HTTP failure, the next export carries each span once", async () => {
-      const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status(500)).mockResolvedValue(status(200));
-      const tm = telemetry();
-      await tm.span("a", () => 1);
-      await tm.span("b", () => 2);
-      await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: 500 });
-      await tm.flush();
-      expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a", "b"]);
-      await tm.shutdown();
-      // Delivered once, so nothing is left for shutdown() to send.
-      expect(fetchMock).toHaveBeenCalledTimes(2);
+    beforeEach(() => {
+      drops = [];
+      warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    });
+    afterEach(() => vi.useRealTimers());
+
+    describe("a retryable failure is retried once per attempt (TRUS-2299)", () => {
+      it("after an HTTP 503, a later flush carries each span once", async () => {
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status(503)).mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.span("b", () => 2);
+        await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: 503 });
+        later();
+        await tm.flush();
+        expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a", "b"]);
+        await tm.shutdown();
+        // Delivered once, so nothing is left for shutdown() to send.
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+
+      it("puts the batch back once on every failed retry, not only the first", async () => {
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockResolvedValueOnce(status(503))
+          .mockResolvedValueOnce(status(502))
+          .mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.span("b", () => 2);
+        await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: 503 });
+        later();
+        await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: 502 });
+        later();
+        await tm.flush();
+        expect(exportedNames(fetchMock.mock.calls[2])).toEqual(["a", "b"]);
+        await tm.shutdown();
+      });
+
+      it("after a network failure, a later flush carries each span once (regression)", async () => {
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockRejectedValueOnce(Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } }))
+          .mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.span("b", () => 2);
+        await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_network_error" });
+        later();
+        await tm.flush();
+        expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a", "b"]);
+        await tm.shutdown();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+
+      it("spans recorded during a failed export queue behind it; nothing queued is evicted", async () => {
+        const first = held();
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementationOnce(() => first.promise)
+          .mockResolvedValue(status(200));
+        const tm = telemetry(3);
+        await tm.span("a", () => 1);
+        await tm.span("b", () => 2);
+        const failing = tm.flush();
+        await tm.span("c", () => 3);
+        await tm.span("d", () => 4);
+        first.settle(status(503));
+        await expect(failing).rejects.toMatchObject({ code: "otlp_export_failed" });
+        later();
+        await tm.flush();
+        expect(fetchMock.mock.calls.slice(1).map(exportedNames)).toEqual([["a", "b"], ["c", "d"]]);
+        expect(tm.droppedSpans).toBe(0);
+        await tm.shutdown();
+      });
     });
 
-    it("puts the batch back once on every failed retry, not only the first", async () => {
-      const fetchMock = vi
-        .spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(status(503))
-        .mockResolvedValueOnce(status(500))
-        .mockResolvedValue(status(200));
-      const tm = telemetry();
-      await tm.span("a", () => 1);
-      await tm.span("b", () => 2);
-      await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: 503 });
-      await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: 500 });
-      await tm.flush();
-      expect(exportedNames(fetchMock.mock.calls[2])).toEqual(["a", "b"]);
-      await tm.shutdown();
-    });
+    describe("retry policy (TRUS-2345)", () => {
+      it.each([400, 401, 403, 413, 500, 501])("drops the batch at once on HTTP %i and never retries it", async (code) => {
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status(code)).mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.span("b", () => 2);
+        await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: code });
+        await tm.span("c", () => 3);
+        await tm.flush();
+        expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["c"]);
+        expect(drops).toEqual([{ count: 2, reason: "rejected", status: code }]);
+        expect(tm.droppedSpans).toBe(2);
+        await tm.shutdown();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
 
-    it("after a network failure, the next export carries each span once (regression)", async () => {
-      const fetchMock = vi
-        .spyOn(globalThis, "fetch")
-        .mockRejectedValueOnce(Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } }))
-        .mockResolvedValue(status(200));
-      const tm = telemetry();
-      await tm.span("a", () => 1);
-      await tm.span("b", () => 2);
-      await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_network_error" });
-      await tm.flush();
-      expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a", "b"]);
-      await tm.shutdown();
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-    });
+      it("a batch the server always rejects no longer blocks later spans", async () => {
+        const delivered: string[] = [];
+        vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+          const names = exportedNames([_url, init]);
+          if (names.includes("poison")) return status(500);
+          delivered.push(...names);
+          return status(200);
+        });
+        const tm = telemetry(5);
+        await tm.span("poison", () => 0);
+        await tm.flush().catch(() => {});
+        for (let i = 0; i < 50; i++) {
+          await tm.span(`s${i}`, () => i);
+          await tm.flush().catch(() => {});
+        }
+        expect(delivered).toEqual(Array.from({ length: 50 }, (_, i) => `s${i}`));
+        await tm.shutdown();
+      });
 
-    it("keeps the cap: a failed batch goes back ahead of newer spans, and only maxBufferedSpans are kept", async () => {
-      // Pins the existing policy so it can't change by accident. With one export in flight
-      // (exports can overlap; TRUS-2345), the failed batch goes back ahead of spans recorded
-      // meanwhile, and the newest are dropped at the cap. OTel's BatchSpanProcessor differs:
-      // it drops a failed batch and never evicts a queued span; TRUS-2345 decides which to
-      // follow. Spans c and d arrive while the failing export is in flight.
-      let fail!: (r: Response) => void;
-      const fetchMock = vi
-        .spyOn(globalThis, "fetch")
-        .mockImplementationOnce(() => new Promise<Response>((resolve) => (fail = resolve)))
-        .mockResolvedValue(status(200));
-      const tm = telemetry(3);
-      await tm.span("a", () => 1);
-      await tm.span("b", () => 2);
-      const failing = tm.flush();
-      await tm.span("c", () => 3);
-      await tm.span("d", () => 4);
-      fail(status(500));
-      await expect(failing).rejects.toMatchObject({ code: "otlp_export_failed" });
-      await tm.flush();
-      expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a", "b", "c"]);
-      await tm.shutdown();
+      it("drops a batch after 5 failed attempts, then carries on", async () => {
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(status(503));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.span("b", () => 2);
+        for (let i = 0; i < 7; i++) {
+          await tm.flush().catch(() => {});
+          later();
+        }
+        expect(fetchMock).toHaveBeenCalledTimes(5);
+        expect(drops).toEqual([{ count: 2, reason: "retry_budget_exhausted", status: 503 }]);
+        fetchMock.mockResolvedValue(status(200));
+        await tm.span("c", () => 3);
+        await tm.flush();
+        expect(exportedNames(fetchMock.mock.calls[5])).toEqual(["c"]);
+        await tm.shutdown();
+      });
+
+      it("backs off: a flush before the retry is due sends nothing", async () => {
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status(503)).mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.flush().catch(() => {});
+        await tm.span("b", () => 2);
+        later(500); // the first back-off is at least 800 ms (1 s, -20% jitter)
+        await tm.flush();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        later();
+        await tm.flush();
+        expect(fetchMock.mock.calls.slice(1).map(exportedNames)).toEqual([["a"], ["b"]]);
+        await tm.shutdown();
+      });
+
+      it("when a retry fails again, newer spans keep waiting behind it", async () => {
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockResolvedValueOnce(status(503))
+          .mockResolvedValueOnce(status(503))
+          .mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.flush().catch(() => {});
+        await tm.span("b", () => 2);
+        later();
+        await expect(tm.flush()).rejects.toMatchObject({ status: 503 });
+        expect(fetchMock).toHaveBeenCalledTimes(2); // only the retry of a; b waits
+        later();
+        await tm.flush();
+        expect(fetchMock.mock.calls.slice(2).map(exportedNames)).toEqual([["a"], ["b"]]);
+        await tm.shutdown();
+      });
+
+      it("makes no requests while backing off at the cap, and drops new spans instead", async () => {
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(status(503));
+        const tm = telemetry(2);
+        await tm.span("a", () => 1);
+        await tm.span("b", () => 2); // fills the buffer: auto-flush, which fails
+        await tm.flush().catch(() => {});
+        for (let i = 0; i < 20; i++) await tm.span(`n${i}`, () => i);
+        await tm.flush().catch(() => {});
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(tm.droppedSpans).toBe(18);
+        expect(drops.every((d) => d.reason === "buffer_full" && d.count === 1)).toBe(true);
+      });
+
+      it.each([
+        ["429, Retry-After in seconds", 429, { "Retry-After": "2" }, 1_000, 1_100],
+        ["503, Retry-After as an HTTP date", 503, { "Retry-After": new Date(Date.UTC(2026, 0, 1, 0, 0, 3)).toUTCString() }, 2_000, 1_100],
+        ["429, Retry-After capped at 60 s", 429, { "Retry-After": "3600" }, 59_000, 1_100],
+      ])("honours %s", async (_label, code, headers, notYet, then) => {
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status(code, headers)).mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.flush().catch(() => {});
+        later(notYet);
+        await tm.flush();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        later(then);
+        await tm.flush();
+        expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a"]);
+        await tm.shutdown();
+      });
+
+      it("ignores Retry-After on 502 and uses the normal back-off", async () => {
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockResolvedValueOnce(status(502, { "Retry-After": "3600" }))
+          .mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.flush().catch(() => {});
+        later();
+        await tm.flush();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        await tm.shutdown();
+      });
+
+      it("admission: a span that arrives while the buffer is full is dropped; queued spans stay", async () => {
+        const first = held();
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementationOnce(() => first.promise)
+          .mockResolvedValue(status(200));
+        const tm = telemetry(3);
+        for (const n of ["a", "b", "c"]) await tm.span(n, () => 0); // c fills the buffer: export starts
+        for (const n of ["d", "e", "f", "g"]) await tm.span(n, () => 0); // g finds the buffer full
+        expect(drops).toEqual([{ count: 1, reason: "buffer_full" }]);
+        first.settle(status(200));
+        await tm.flush();
+        expect(fetchMock.mock.calls.map(exportedNames)).toEqual([["a", "b", "c"], ["d", "e", "f"]]);
+        await tm.shutdown();
+      });
+
+      it("runs one export at a time", async () => {
+        const first = held();
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementationOnce(() => first.promise)
+          .mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        const one = tm.flush();
+        await tm.span("b", () => 2);
+        const two = tm.flush();
+        expect(tm.flush()).toBe(two); // concurrent callers share one follow-up
+        await new Promise((r) => setImmediate(r));
+        expect(fetchMock).toHaveBeenCalledTimes(1); // b waits while a is in flight
+        first.settle(status(200));
+        await one;
+        await two; // the follow-up sends what arrived meanwhile
+        expect(fetchMock.mock.calls.map(exportedNames)).toEqual([["a"], ["b"]]);
+        await tm.shutdown();
+      });
+
+      it("shutdown() waits for the export in flight, then sends the rest", async () => {
+        const first = held();
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementationOnce(() => first.promise)
+          .mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        const inFlight = tm.flush();
+        await tm.span("b", () => 2);
+        let done = false;
+        const closing = tm.shutdown().then(() => (done = true));
+        await new Promise((r) => setImmediate(r)); // let everything that isn't waiting run
+        expect(done).toBe(false);
+        expect(fetchMock).toHaveBeenCalledTimes(1); // b isn't sent while a is in flight
+        first.settle(status(200));
+        await inFlight;
+        await closing;
+        expect(fetchMock.mock.calls.map(exportedNames)).toEqual([["a"], ["b"]]);
+      });
+
+      it("shutdown() retries a backing-off batch at once, and drops it if that fails", async () => {
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(status(503));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.flush().catch(() => {});
+        await expect(tm.shutdown()).rejects.toMatchObject({ status: 503 });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(drops).toEqual([{ count: 1, reason: "shutdown", status: 503 }]);
+      });
+
+      it("without onDrop, warns once per episode, with no span content", async () => {
+        vi.spyOn(globalThis, "fetch")
+          .mockResolvedValueOnce(status(400))
+          .mockResolvedValueOnce(status(400))
+          .mockResolvedValueOnce(status(200))
+          .mockResolvedValueOnce(status(400));
+        const tm = telemetry(100, false);
+        for (const n of ["synthetic-secret-name-1", "synthetic-secret-name-2"]) {
+          await tm.span(n, () => 0);
+          await tm.flush().catch(() => {});
+        }
+        expect(warn).toHaveBeenCalledTimes(1);
+        const message = String(warn.mock.calls[0][0]);
+        expect(message).toBe(
+          "TrustModel telemetry: dropped 1 span(s) (rejected, HTTP 400). Further drops are counted in droppedSpans until an export succeeds.",
+        );
+        expect(message).not.toContain("synthetic-secret");
+        await tm.span("ok", () => 0);
+        await tm.flush(); // success ends the episode
+        await tm.span("x", () => 0);
+        await tm.flush().catch(() => {});
+        expect(warn).toHaveBeenCalledTimes(2);
+        expect(tm.droppedSpans).toBe(3);
+      });
+
+      it("with onDrop, never warns, and a throwing onDrop doesn't break telemetry", async () => {
+        vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status(400)).mockResolvedValue(status(200));
+        const tm = autoInit({
+          apiKey: "tm-test", agentId: "synthetic-agent", domain: "general_ai",
+          baseUrl: "https://otel.invalid", flushIntervalMs: 0,
+          onDrop: () => {
+            throw new Error("synthetic callback failure");
+          },
+        });
+        await tm.span("a", () => 1);
+        await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: 400 });
+        expect(tm.droppedSpans).toBe(1);
+        expect(warn).not.toHaveBeenCalled();
+        await tm.shutdown();
+      });
     });
   });
 });

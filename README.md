@@ -93,6 +93,24 @@ const answer = await tm.span("llm.call", async () => callOpenAI(prompt), { model
 await tm.flush();      // send buffered spans (also auto-flushes on a timer + on exit)
 ```
 
+**Delivery is best-effort; telemetry never blocks your agent.** A network error or HTTP
+429/502/503/504 is retried on later flushes with back-off (honouring `Retry-After`), up
+to 5 attempts. Any other error status drops the batch, and a full buffer
+(`maxBufferedSpans`, default 100) drops new spans. Count drops with `onDrop`; without it
+the SDK writes one `console.warn` per run of failures:
+
+```ts
+const tm = autoInit({
+  apiKey: process.env.TRUSTMODEL_API_KEY!,
+  agentId: "my-agent",
+  domain: "general_ai",
+  onDrop: ({ count, reason, status }) => metrics.increment("tm.spans_dropped", count, { reason, status }),
+});
+
+tm.droppedSpans;       // total dropped so far
+await tm.shutdown();   // waits for the export in flight, then one last try
+```
+
 ### Automatic instrumentation (openai / anthropic / langchain)
 
 Opt-in, zero-code capture via OpenInference — install the OTel + instrumentor peers, then:
