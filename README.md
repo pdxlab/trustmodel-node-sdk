@@ -110,8 +110,12 @@ const tm = autoInit({
 });
 
 tm.droppedSpans;       // total dropped so far
-await tm.shutdown();   // waits for the export in flight (at most 10 s), then one last try
+await tm.shutdown();   // waits for the export in flight, then one last try (see below)
 ```
+
+Each request is limited to 10 s. With a receiver that never answers, `shutdown()` takes up
+to about 20 s: the export in flight, then one last attempt. With a slow one, it takes one
+request per `maxBufferedSpans` spans queued. Allow for that in a SIGTERM handler.
 
 ### Automatic instrumentation (openai / anthropic / langchain)
 

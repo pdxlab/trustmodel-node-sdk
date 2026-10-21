@@ -406,6 +406,30 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
         await tm.shutdown();
       });
 
+      it("a flush sends what was queued when its drain began, not spans recorded during it", async () => {
+        const first = held();
+        const second = held();
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementationOnce(() => first.promise)
+          .mockImplementationOnce(() => second.promise)
+          .mockResolvedValue(status(200));
+        const tm = telemetry(4);
+        for (const n of ["a", "b", "c", "d"]) await tm.span(n, () => 0); // export starts
+        for (const n of ["e", "f", "g"]) await tm.span(n, () => 0); // below the batch: no auto-flush
+        const flushing = tm.flush(); // waits for a–d, then drains e–g
+        first.settle(status(200));
+        await new Promise((r) => setImmediate(r));
+        expect(fetchMock).toHaveBeenCalledTimes(2); // e–g in flight
+        for (const n of ["h", "i"]) await tm.span(n, () => 0);
+        second.settle(status(200));
+        await flushing;
+        expect(fetchMock.mock.calls.map(exportedNames)).toEqual([["a", "b", "c", "d"], ["e", "f", "g"]]);
+        await tm.flush();
+        expect(exportedNames(fetchMock.mock.calls[2])).toEqual(["h", "i"]);
+        await tm.shutdown();
+      });
+
       it("delivers every span with maxBufferedSpans: 1", async () => {
         const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(status(200));
         const tm = telemetry(1);

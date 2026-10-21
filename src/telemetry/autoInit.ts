@@ -95,8 +95,8 @@ interface FinishedSpan {
 }
 
 // OTLP/HTTP retry policy (TRUS-2345), modelled on @opentelemetry/otlp-exporter-base: retry a
-// network error, a timeout or 429/502/503/504, at most 5 attempts per batch, back-off
-// 1 s × 1.5ⁿ with ±20% jitter. Differences: 500 is retried too, because aurora answers 500
+// network error, a timeout or 429/502/503/504 with back-off 1 s × 1.5ⁿ and ±20% jitter, 5
+// attempts per batch in total (OTel: 5 retries within a 10 s deadline). Differences: 500 is retried too, because aurora answers 500
 // for any ingest exception and ingest is idempotent per span (TRUS-2350); Retry-After is read
 // on 429 and 503 only, capped at 60 s; OTel's 5 s back-off cap is never reached in 5 attempts.
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
