@@ -1,8 +1,9 @@
 name: Release
 
-# Publishes @trustmodel/sdk to npm when a vX.Y.Z tag is pushed.
+# Stages @trustmodel/sdk on npm when a vX.Y.Z tag is pushed.
 # No npm token: npm trusts this workflow + the `npm` environment (Trusted Publishing,
-# OIDC), and the publish waits for a reviewer to approve that environment.
+# OIDC). The version only goes live once a maintainer approves the staged package
+# with 2FA (npmjs.com → Staged Packages, or `npm stage approve <stage-id>`).
 
 on:
   push:
@@ -53,11 +54,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          # Node 24 ships npm 11, which Trusted Publishing needs (>= 11.5.1).
           node-version: "24"
           registry-url: https://registry.npmjs.org
+      - name: npm supports staged publishing
+        # `npm stage` needs npm >= 11.15.0.
+        run: |
+          node -e '
+            const [maj, min] = process.argv[1].split(".").map(Number);
+            if (maj < 11 || (maj === 11 && min < 15)) {
+              console.error(`::error::npm ${process.argv[1]} is older than 11.15.0`);
+              process.exit(1);
+            }' "$(npm --version)"
       - run: npm ci
-      - run: npm publish --provenance --access public
+      - run: npm stage publish --provenance --access public
 
   github-release:
     needs: publish
