@@ -13,6 +13,11 @@ Intended release: **0.4.0** (behaviour changes below).
   blank, another option, over 200 characters), or in the `--model=<name>` form, is an
   error, checked before anything is read or sent. The CLI summary has a `▶ model:` line,
   and `--dry-run` shows `agent_model` in the trace (TRUS-2274).
+- `autoInit()` options `onDrop` (called with `{ count, reason, status? }` when spans are
+  dropped; `reason` is `"rejected"`, `"retry_budget_exhausted"`, `"buffer_full"` or
+  `"shutdown"`) and `maxQueueSize`; `tm.droppedSpans`, the total dropped so far; and the
+  `DroppedSpans` type, from the package root and `@trustmodel/sdk/telemetry`
+  (TRUS-2345).
 
 ### Fixed
 - `trustmodel eval-agent` sends the model the agent ran on as `agent_model`, so an
@@ -79,32 +84,46 @@ Intended release: **0.4.0** (behaviour changes below).
   failed batch waits out its back-off, and flushes during it send nothing (TRUS-2345).
 
 ### Changed — check these before upgrading
-- **`autoInit()` retries only what can succeed later** (TRUS-2345), with the same
-  defaults as OpenTelemetry's OTLP/HTTP exporter:
-  - A network error or HTTP 429, 502, 503 or 504 is retried on a later flush, after a
-    back-off of 1 s × 1.5ⁿ (at most 5 s, ±20%). On 429 and 503 a `Retry-After` header
-    (seconds or an HTTP date) sets the wait instead, capped at 60 s.
+- **`autoInit()` retries only what can succeed later** (TRUS-2345). The policy is
+  modelled on OpenTelemetry's OTLP/HTTP exporter:
+  - A network error, a timeout, or HTTP 429, 500, 502, 503 or 504 is retried on a later
+    flush, after a back-off of 1 s × 1.5ⁿ (±20%). On 429 and 503 a `Retry-After` header
+    (whole seconds or an HTTP date) sets the wait instead, capped at 60 s.
   - After 5 attempts in total the batch is dropped.
-  - **Any other status (400, 401, 403, 413, 500, 501…) drops the batch at once.** Before,
+  - **Any other status (400, 401, 403, 413, 501…) drops the batch at once.** Before,
     every failure was retried, without limit.
-- **A full buffer drops the incoming span**, not a queued one, as OpenTelemetry's
-  `BatchSpanProcessor` does. The buffer holds `maxBufferedSpans` (default 100) waiting
-  spans, plus the one batch waiting to be retried.
-- **Dropped spans are reported.** `autoInit()` calls the new `onDrop` option with
-  `{ count, reason, status? }` (`reason`: `"rejected"`, `"retry_budget_exhausted"`,
-  `"buffer_full"` or `"shutdown"`). Without `onDrop`, it writes one `console.warn` per
-  run of failures, naming the count, the reason and the HTTP status, never span content;
-  the next successful export starts a new run. The total is on the new
-  `tm.droppedSpans`.
+  - Differences from OpenTelemetry: 500 is retried, because the TrustModel API answers
+    500 for a transient ingest failure and ingest is idempotent per span; OTel reads
+    `Retry-After` on all four of its retryable statuses, with no cap.
+- **Each export times out after 10 s** (OTel's default) and counts as a network error,
+  so it is retried. Before, there was no timeout.
+- **A full queue drops the incoming span**, not a queued one, as OpenTelemetry's
+  `BatchSpanProcessor` does. The new `maxQueueSize` option sets how many spans can wait
+  (default 2048, or `maxBufferedSpans` if larger). `maxBufferedSpans` keeps its default
+  of 100 and now also sets how many spans go in one request, so a large queue is sent in
+  several requests.
+- **`maxBufferedSpans` must be a whole number of at least 1, and `maxQueueSize` at least
+  `maxBufferedSpans`**, or `autoInit()` throws `TrustModelError` with
+  `code: "config_error"`. Before, `0` sent every span on its own, and `NaN` turned
+  automatic flushing off.
+- **Dropped spans are reported**, through the new `onDrop` option or a `console.warn`.
+  Without `onDrop`, the SDK prints one warning naming the count, the reason and the HTTP
+  status, never span content. It prints again only after a failed export is followed by
+  a successful one.
 - **One export at a time.** `flush()` during an export waits for it, then sends what was
   recorded meanwhile; concurrent callers share that second export.
 - **`flush()` while a batch is backing off resolves without sending.** It still rejects
   (`otlp_export_failed` with `status`, or `otlp_network_error`) when the export it makes
   fails, as before.
-- **`shutdown()` waits for the export in flight**, then tries once more without waiting
-  out the back-off. What still can't be delivered is dropped with reason `"shutdown"`,
-  and `shutdown()` rejects with the first error. Before, it could return while an export
-  was still running.
+- **`shutdown()` waits for the export in flight**, then tries what is left once, without
+  waiting out the back-off. Before, it could return while an export was still running.
+  - A batch the server rejects is dropped as `rejected`, and the rest is still tried.
+  - After a retryable failure, the rest is dropped as `"shutdown"` without being sent, so
+    shutdown takes at most one more timeout.
+  - `shutdown()` rejects with the first error.
+- **On `beforeExit` (Node), `autoInit()` now runs `shutdown()` instead of `flush()`**.
+  So a batch that is backing off is tried once more at exit and then dropped, and the
+  flush timer stops.
 - **`agentic.evaluate()` throws `TrustModelError` `validation_error` for an unusable
   `agentModel`**: not a string, over 200 characters, or containing NUL. Blank and `null`
   still count as not given. Before, any value was sent as-is. The message never repeats

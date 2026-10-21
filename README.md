@@ -93,11 +93,13 @@ const answer = await tm.span("llm.call", async () => callOpenAI(prompt), { model
 await tm.flush();      // send buffered spans (also auto-flushes on a timer + on exit)
 ```
 
-**Delivery is best-effort; telemetry never blocks your agent.** A network error or HTTP
-429/502/503/504 is retried on later flushes with back-off (honouring `Retry-After`), up
-to 5 attempts. Any other error status drops the batch, and a full buffer
-(`maxBufferedSpans`, default 100) drops new spans. Count drops with `onDrop`; without it
-the SDK writes one `console.warn` per run of failures:
+**Delivery is best-effort, and telemetry doesn't block your agent's own work.** Each
+export times out after 10 s. A network error, a timeout or HTTP 429/500/502/503/504 is
+retried on later flushes with back-off, up to 5 attempts; `Retry-After` is honoured on 429
+and 503. Any other error status drops the batch. Spans wait in a queue of `maxQueueSize`
+(default 2048) and are sent `maxBufferedSpans` (default 100) per request. A span that
+finishes while the queue is full is dropped. Count drops with `onDrop`; without it, the
+SDK writes one `console.warn`, and another only after exports recover from a failure:
 
 ```ts
 const tm = autoInit({
@@ -108,7 +110,7 @@ const tm = autoInit({
 });
 
 tm.droppedSpans;       // total dropped so far
-await tm.shutdown();   // waits for the export in flight, then one last try
+await tm.shutdown();   // waits for the export in flight (at most 10 s), then one last try
 ```
 
 ### Automatic instrumentation (openai / anthropic / langchain)

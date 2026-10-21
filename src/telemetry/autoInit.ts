@@ -30,12 +30,16 @@ export interface AutoInitOptions {
   baseUrl?: string;
   /** Auto-flush the buffer every N ms (0 disables the timer). Default 5000. */
   flushIntervalMs?: number;
-  /** Flush automatically once the buffer reaches this many spans. Default 100. A span
-   *  that finishes while the buffer is full is dropped (counted in `droppedSpans`). */
+  /** Spans per export request, and the queue length that starts an automatic flush. A
+   *  whole number, at least 1. Default 100. */
   maxBufferedSpans?: number;
+  /** Most spans waiting to be sent. A span that finishes while the queue is full is
+   *  dropped (counted in `droppedSpans`). A whole number, at least `maxBufferedSpans`.
+   *  Default 2048 (OTel's `BatchSpanProcessor` default), or `maxBufferedSpans` if larger. */
+  maxQueueSize?: number;
   /** Called whenever spans are dropped, with no span content. Without it, the SDK prints
-   *  one `console.warn` per episode (until the next successful export). An exception
-   *  thrown here is ignored. */
+   *  one `console.warn`, and prints again only after a failed export is followed by a
+   *  successful one. An exception thrown here is ignored. */
   onDrop?: (dropped: DroppedSpans) => void;
 }
 
@@ -43,9 +47,10 @@ export interface AutoInitOptions {
 export interface DroppedSpans {
   count: number;
   /** `rejected`: the server answered a status that isn't retried (400, 401, 403, 413,
-   *  500, …). `retry_budget_exhausted`: 5 attempts failed with a retryable error.
-   *  `buffer_full`: the span finished while the buffer was full. `shutdown`: the final
-   *  attempt in `shutdown()` failed. */
+   *  501, …), including during `shutdown()`. `retry_budget_exhausted`: 5 attempts failed
+   *  with a retryable error. `buffer_full`: the span finished while the queue was full.
+   *  `shutdown`: in `shutdown()`, the last attempt failed with a retryable error, or was
+   *  not made because an earlier batch had. */
   reason: "rejected" | "retry_budget_exhausted" | "buffer_full" | "shutdown";
   /** The HTTP status of the failed export, when there was one. */
   status?: number;
@@ -59,11 +64,12 @@ export interface Telemetry {
    *  even if `fn` throws (marking it errored), then rethrows. */
   span<T>(name: string, fn: () => Promise<T> | T, attributes?: Record<string, SpanAttributeValue>): Promise<T>;
   /** Send what is due now: a batch waiting to be retried (once its back-off has passed),
-   *  then the buffer. One export runs at a time; a call made while one is running waits
-   *  for it and then sends what is due. */
+   *  then the queue, `maxBufferedSpans` spans per request. One export runs at a time; a
+   *  call made while one is running waits for it and then sends what is due. */
   flush(): Promise<void>;
-  /** Stop the timer, wait for an export in flight, then try everything left once, back-off
-   *  ignored. Also runs on process exit when available. */
+  /** Stop the timer, wait for an export in flight, then try what is left once, back-off
+   *  ignored; after a retryable failure the rest is dropped instead of sent. Also runs on
+   *  `beforeExit` in Node. */
   shutdown(): Promise<void>;
   /** Spans dropped since `autoInit()`, for any reason. */
   readonly droppedSpans: number;
@@ -88,29 +94,50 @@ interface FinishedSpan {
   error?: string;
 }
 
-// OTLP/HTTP retry policy (TRUS-2345), with the defaults of @opentelemetry/otlp-exporter-base:
-// retry only on a network error or 429/502/503/504, at most 5 attempts per batch,
-// exponential back-off with jitter, and Retry-After honoured on 429 and 503.
-const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+// OTLP/HTTP retry policy (TRUS-2345), modelled on @opentelemetry/otlp-exporter-base: retry a
+// network error, a timeout or 429/502/503/504, at most 5 attempts per batch, back-off
+// 1 s × 1.5ⁿ with ±20% jitter. Differences: 500 is retried too, because aurora answers 500
+// for any ingest exception and ingest is idempotent per span (TRUS-2350); Retry-After is read
+// on 429 and 503 only, capped at 60 s; OTel's 5 s back-off cap is never reached in 5 attempts.
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 const RETRY_AFTER_STATUS = new Set([429, 503]);
 const MAX_EXPORT_ATTEMPTS = 5;
 const INITIAL_BACKOFF_MS = 1_000;
-const MAX_BACKOFF_MS = 5_000;
 const BACKOFF_MULTIPLIER = 1.5;
 const MAX_RETRY_AFTER_MS = 60_000;
+/** Per request, the OTLP/HTTP exporter's default. Without it, one request that never
+ *  answers holds the only export slot until fetch gives up (about 5 minutes in Node). */
+const EXPORT_TIMEOUT_MS = 10_000;
+const DEFAULT_MAX_QUEUE_SIZE = 2048;
 
 /** Back-off before attempt `failures + 1`, with ±20% jitter. */
 function backoffMs(failures: number): number {
-  const base = Math.min(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS * BACKOFF_MULTIPLIER ** (failures - 1));
-  return base * (0.8 + Math.random() * 0.4);
+  return INITIAL_BACKOFF_MS * BACKOFF_MULTIPLIER ** (failures - 1) * (0.8 + Math.random() * 0.4);
 }
 
-/** A Retry-After header (seconds, or an HTTP date) as a delay in ms, capped at 60 s. */
+/** A Retry-After header (whole seconds, or an HTTP date) as a delay in ms, capped at 60 s. */
 function retryAfterMs(header: string | null, now: number): number | undefined {
   const value = header?.trim();
   if (!value) return undefined;
-  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - now;
+  // Date.parse also accepts "1.5" or "-5", which are neither form.
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : /[a-z]/i.test(value) ? Date.parse(value) - now : NaN;
   return Number.isNaN(ms) ? undefined : Math.min(Math.max(ms, 0), MAX_RETRY_AFTER_MS);
+}
+
+/** Whether a failed export may succeed if sent again. */
+function isRetryable(err: unknown): boolean {
+  return (
+    err instanceof TrustModelError &&
+    (err.code === "otlp_network_error" || (err.status !== undefined && RETRYABLE_STATUS.has(err.status)))
+  );
+}
+
+/** A size option must be a whole number of at least `min`; checked when autoInit() runs. */
+function wholeNumberOption(value: number, name: string, min: number): number {
+  if (!Number.isSafeInteger(value) || value < min) {
+    throw new TrustModelError(`${name} must be a whole number of at least ${min}`, { code: "config_error" });
+  }
+  return value;
 }
 
 function randomHex(bytes: number): string {
@@ -150,7 +177,12 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
 
   const url = otlpTracesUrl(opts);
   const sessionId = randomHex(8);
-  const maxBuffered = opts.maxBufferedSpans ?? 100;
+  const maxBuffered = wholeNumberOption(opts.maxBufferedSpans ?? 100, "maxBufferedSpans", 1);
+  const maxQueue = wholeNumberOption(
+    opts.maxQueueSize ?? Math.max(DEFAULT_MAX_QUEUE_SIZE, maxBuffered),
+    "maxQueueSize",
+    maxBuffered,
+  );
   const flushIntervalMs = opts.flushIntervalMs ?? 5000;
 
   const resourceAttrs: Record<string, SpanAttributeValue> = {
@@ -163,7 +195,7 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
     resourceAttrs["trustmodel.frameworks"] = opts.frameworks.join(",");
   }
 
-  // New spans, capped at maxBuffered: a span that finishes while it's full is dropped, so a
+  // New spans, capped at maxQueue: a span that finishes while it's full is dropped, so a
   // queued span is never evicted. A batch whose export failed with a retryable error waits
   // in `retry` (one at a time) until its back-off has passed; newer spans queue behind it.
   let buffer: FinishedSpan[] = [];
@@ -171,7 +203,10 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
   let inFlight: Promise<void> | undefined;
   let followUp: Promise<void> | undefined;
   let droppedSpans = 0;
-  let warnedThisEpisode = false;
+  // One warning, then another only after a failed export is followed by a successful one,
+  // so drops that keep happening under load don't print on every round trip.
+  let warned = false;
+  let failedSinceSuccess = false;
 
   const drop = (dropped: DroppedSpans): void => {
     droppedSpans += dropped.count;
@@ -183,12 +218,12 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
       }
       return;
     }
-    if (warnedThisEpisode) return;
-    warnedThisEpisode = true;
+    if (warned) return;
+    warned = true;
     console.warn(
       `TrustModel telemetry: dropped ${dropped.count} span(s) (${dropped.reason}` +
         `${dropped.status ? `, HTTP ${dropped.status}` : ""}). ` +
-        "Further drops are counted in droppedSpans until an export succeeds.",
+        "Further drops are counted in droppedSpans and not logged until exports recover.",
     );
   };
 
@@ -200,6 +235,7 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
     status?: number,
     retryAfter: string | null = null,
   ): void => {
+    failedSinceSuccess = true;
     const withStatus = status === undefined ? {} : { status };
     if (status !== undefined && !RETRYABLE_STATUS.has(status)) {
       drop({ count: batch.length, reason: "rejected", status });
@@ -238,6 +274,8 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
         },
       ],
     };
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), EXPORT_TIMEOUT_MS);
     let res: Response;
     try {
       res = await fetch(url, {
@@ -247,13 +285,16 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
           "X-API-Key": opts.apiKey,
         },
         body: JSON.stringify(payload),
+        signal: controller.signal,
       });
     } catch (err) {
       afterFailure(batch, failures + 1, final);
-      throw new TrustModelError(`OTLP export error: network error (${networkFailureSummary(err)})`, {
-        code: "otlp_network_error",
-        detail: err,
-      });
+      const why = controller.signal.aborted
+        ? `timed out after ${EXPORT_TIMEOUT_MS} ms`
+        : `network error (${networkFailureSummary(err)})`;
+      throw new TrustModelError(`OTLP export error: ${why}`, { code: "otlp_network_error", detail: err });
+    } finally {
+      clearTimeout(timeout);
     }
     if (!res.ok) {
       afterFailure(batch, failures + 1, final, res.status, res.headers.get("retry-after"));
@@ -262,35 +303,44 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
         code: "otlp_export_failed",
       });
     }
-    warnedThisEpisode = false;
+    if (failedSinceSuccess) {
+      failedSinceSuccess = false;
+      warned = false;
+    }
   };
 
-  /** Send the retry batch (if due, or always when `final`), then the buffer. Outside
-   *  `final`, a failure stops here and the buffer waits; in `final`, both are tried and
-   *  the first error is rethrown. */
+  /** Send the retry batch (if due, or always when `final`), then what is queued now, in
+   *  batches of maxBuffered; spans recorded meanwhile wait for the next flush. Outside
+   *  `final`, the first failure stops the drain and the rest waits. In `final`, a batch the
+   *  server rejected doesn't stop the others, but after a retryable failure (the receiver is
+   *  down or slow) the rest is dropped unsent, so shutdown() can't take one timeout per
+   *  batch. The first error is rethrown. */
   const drain = async (final: boolean): Promise<void> => {
     let firstError: unknown;
+    const send = async (batch: FinishedSpan[], failures: number): Promise<boolean> => {
+      try {
+        await exportBatch(batch, failures, final);
+        return true;
+      } catch (err) {
+        if (!final) throw err;
+        firstError ??= err;
+        return !isRetryable(err);
+      }
+    };
+    let carryOn = true;
     if (retry) {
       if (!final && Date.now() < retry.notBefore) return; // backing off; newer spans wait
       const { batch, failures } = retry;
       retry = undefined;
-      try {
-        await exportBatch(batch, failures, final);
-      } catch (err) {
-        if (!final) throw err;
-        firstError = err;
-      }
+      carryOn = await send(batch, failures);
     }
-    if (buffer.length > 0) {
-      const batch = buffer;
-      buffer = [];
-      try {
-        await exportBatch(batch, 0, final);
-      } catch (err) {
-        if (!final) throw err;
-        firstError ??= err;
-      }
+    let pending = buffer.length;
+    while (carryOn && pending > 0) {
+      const batch = buffer.splice(0, Math.min(pending, maxBuffered));
+      pending -= batch.length;
+      carryOn = await send(batch, 0);
     }
+    if (!carryOn && buffer.length > 0) drop({ count: buffer.splice(0).length, reason: "shutdown" });
     if (firstError !== undefined) throw firstError;
   };
 
@@ -336,9 +386,9 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
       throw err;
     } finally {
       record.endNano = nowNano();
-      if (buffer.length >= maxBuffered) drop({ count: 1, reason: "buffer_full" });
+      if (buffer.length >= maxQueue) drop({ count: 1, reason: "buffer_full" });
       else buffer.push(record);
-      // Best-effort auto-flush when the buffer fills; never throw from here.
+      // Best-effort auto-flush once a batch is ready; never throw from here.
       if (buffer.length >= maxBuffered) void flush().catch(() => {});
     }
   };

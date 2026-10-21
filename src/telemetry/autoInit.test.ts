@@ -101,10 +101,11 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
     type Drop = { count: number; reason: string; status?: number };
     let drops: Drop[];
     let warn: ReturnType<typeof vi.spyOn>;
-    const telemetry = (maxBufferedSpans = 100, withOnDrop = true) =>
+    const telemetry = (maxBufferedSpans = 100, withOnDrop = true, maxQueueSize?: number) =>
       autoInit({
         apiKey: "tm-test", agentId: "synthetic-agent", domain: "general_ai",
         baseUrl: "https://otel.invalid", flushIntervalMs: 0, maxBufferedSpans,
+        ...(maxQueueSize === undefined ? {} : { maxQueueSize }),
         ...(withOnDrop ? { onDrop: (d: Drop) => void drops.push(d) } : {}),
       });
     const exportedNames = (call: unknown[]) =>
@@ -200,7 +201,20 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
     });
 
     describe("retry policy (TRUS-2345)", () => {
-      it.each([400, 401, 403, 413, 500, 501])("drops the batch at once on HTTP %i and never retries it", async (code) => {
+      it.each([429, 500, 502, 503, 504])("retries HTTP %i on a later flush", async (code) => {
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status(code)).mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await expect(tm.flush()).rejects.toMatchObject({ code: "otlp_export_failed", status: code });
+        later();
+        await tm.flush();
+        expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a"]);
+        expect(drops).toEqual([]);
+        await tm.shutdown();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+
+      it.each([400, 401, 403, 413, 501])("drops the batch at once on HTTP %i and never retries it", async (code) => {
         const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status(code)).mockResolvedValue(status(200));
         const tm = telemetry();
         await tm.span("a", () => 1);
@@ -219,7 +233,7 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
         const delivered: string[] = [];
         vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
           const names = exportedNames([_url, init]);
-          if (names.includes("poison")) return status(500);
+          if (names.includes("poison")) return status(400);
           delivered.push(...names);
           return status(200);
         });
@@ -288,15 +302,16 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
 
       it("makes no requests while backing off at the cap, and drops new spans instead", async () => {
         const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(status(503));
-        const tm = telemetry(2);
+        const tm = telemetry(2, true, 2);
         await tm.span("a", () => 1);
-        await tm.span("b", () => 2); // fills the buffer: auto-flush, which fails
+        await tm.span("b", () => 2); // fills the queue: auto-flush, which fails
         await tm.flush().catch(() => {});
         for (let i = 0; i < 20; i++) await tm.span(`n${i}`, () => i);
         await tm.flush().catch(() => {});
         expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(tm.droppedSpans).toBe(18);
         expect(drops.every((d) => d.reason === "buffer_full" && d.count === 1)).toBe(true);
+        await tm.shutdown().catch(() => {});
       });
 
       it.each([
@@ -314,6 +329,34 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
         later(then);
         await tm.flush();
         expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a"]);
+        await tm.shutdown();
+      });
+
+      it("ignores a Retry-After that is neither whole seconds nor a date", async () => {
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status(429, { "Retry-After": "1.5" })).mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.flush().catch(() => {});
+        later(500); // Date.parse("1.5") is a date in 2001, which would mean "retry now"
+        await tm.flush();
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        await tm.shutdown();
+      });
+
+      it("backs off 1 s × 1.5ⁿ between attempts", async () => {
+        vi.spyOn(Math, "random").mockReturnValue(0.5); // jitter factor exactly 1
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(status(503));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.flush().catch(() => {});
+        for (const [i, wait] of [1_000, 1_500, 2_250, 3_375].entries()) {
+          later(wait - 1);
+          await tm.flush().catch(() => {});
+          expect(fetchMock).toHaveBeenCalledTimes(i + 1);
+          later(1);
+          await tm.flush().catch(() => {});
+          expect(fetchMock).toHaveBeenCalledTimes(i + 2);
+        }
         await tm.shutdown();
       });
 
@@ -337,13 +380,103 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
           .spyOn(globalThis, "fetch")
           .mockImplementationOnce(() => first.promise)
           .mockResolvedValue(status(200));
-        const tm = telemetry(3);
-        for (const n of ["a", "b", "c"]) await tm.span(n, () => 0); // c fills the buffer: export starts
-        for (const n of ["d", "e", "f", "g"]) await tm.span(n, () => 0); // g finds the buffer full
+        const tm = telemetry(3, true, 3);
+        for (const n of ["a", "b", "c"]) await tm.span(n, () => 0); // c fills the queue: export starts
+        for (const n of ["d", "e", "f", "g"]) await tm.span(n, () => 0); // g finds the queue full
         expect(drops).toEqual([{ count: 1, reason: "buffer_full" }]);
         first.settle(status(200));
         await tm.flush();
         expect(fetchMock.mock.calls.map(exportedNames)).toEqual([["a", "b", "c"], ["d", "e", "f"]]);
+        await tm.shutdown();
+      });
+
+      it("keeps a burst on a healthy server: the queue holds more than one batch", async () => {
+        const first = held();
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementationOnce(() => first.promise)
+          .mockResolvedValue(status(200));
+        const tm = telemetry(2); // batches of 2, default queue of 2048
+        for (const n of ["a", "b", "c", "d", "e", "f", "g", "h"]) await tm.span(n, () => 0);
+        first.settle(status(200));
+        await tm.flush();
+        expect(fetchMock.mock.calls.map(exportedNames)).toEqual([["a", "b"], ["c", "d"], ["e", "f"], ["g", "h"]]);
+        expect(tm.droppedSpans).toBe(0);
+        expect(warn).not.toHaveBeenCalled();
+        await tm.shutdown();
+      });
+
+      it("delivers every span with maxBufferedSpans: 1", async () => {
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(status(200));
+        const tm = telemetry(1);
+        for (const n of ["a", "b", "c", "d", "e"]) await tm.span(n, () => 0);
+        await tm.flush();
+        const batches = fetchMock.mock.calls.map(exportedNames);
+        expect(batches.flat()).toEqual(["a", "b", "c", "d", "e"]);
+        expect(batches.every((b) => b.length === 1)).toBe(true);
+        await tm.shutdown();
+      });
+
+      it.each([
+        [{ maxBufferedSpans: 0 }],
+        [{ maxBufferedSpans: -1 }],
+        [{ maxBufferedSpans: 1.5 }],
+        [{ maxBufferedSpans: Number.NaN }],
+        [{ maxQueueSize: 50 }], // below the default batch of 100
+        [{ maxBufferedSpans: 10, maxQueueSize: 5 }],
+      ])("rejects the size option %o with config_error", (sizes) => {
+        expect(() =>
+          autoInit({ apiKey: "tm-test", agentId: "synthetic-agent", domain: "general_ai", flushIntervalMs: 0, ...sizes }),
+        ).toThrow(expect.objectContaining({ code: "config_error" }));
+      });
+
+      it("a hung request times out after 10 s, counts as a network error, and frees the export", async () => {
+        vi.useRealTimers();
+        vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+        vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementationOnce(
+            (_url, init) =>
+              new Promise((_resolve, reject) =>
+                init!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))),
+              ),
+          )
+          .mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        const hung = tm.flush();
+        const outcome = hung.catch((e) => e);
+        await vi.advanceTimersByTimeAsync(9_999);
+        await tm.span("b", () => 2);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(await outcome).toMatchObject({
+          code: "otlp_network_error",
+          message: "OTLP export error: timed out after 10000 ms",
+        });
+        later();
+        await tm.flush();
+        expect(fetchMock.mock.calls.slice(1).map(exportedNames)).toEqual([["a"], ["b"]]);
+        expect(vi.getTimerCount()).toBe(0); // each request's timer is cleared once it settles
+        await tm.shutdown();
+      });
+
+      it("the flush timer sends a backing-off batch once it is due", async () => {
+        vi.useRealTimers();
+        vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+        vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status(503)).mockResolvedValue(status(200));
+        const tm = autoInit({
+          apiKey: "tm-test", agentId: "synthetic-agent", domain: "general_ai",
+          baseUrl: "https://otel.invalid", flushIntervalMs: 1_000,
+        });
+        await tm.span("a", () => 1);
+        await vi.advanceTimersByTimeAsync(1_000); // first export: 503
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(2_000); // the back-off (at most 1.2 s) has passed
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a"]);
         await tm.shutdown();
       });
 
@@ -389,6 +522,77 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
         expect(fetchMock.mock.calls.map(exportedNames)).toEqual([["a"], ["b"]]);
       });
 
+      it("a flush made from a failed flush's handler doesn't run beside the follow-up", async () => {
+        // The follow-up and the handler both start a drain as the first export settles; only
+        // one may send.
+        const first = held();
+        const second = held();
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockImplementationOnce(() => first.promise)
+          .mockImplementationOnce(() => second.promise)
+          .mockResolvedValue(status(200));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        const reflushed = tm.flush().catch(() => tm.flush());
+        await tm.span("b", () => 2);
+        const followUp = tm.flush();
+        first.settle(status(503, { "Retry-After": "0" })); // the retry of a is due at once
+        await new Promise((r) => setImmediate(r));
+        expect(fetchMock).toHaveBeenCalledTimes(2); // the retry of a; b waits for it
+        second.settle(status(200));
+        await reflushed;
+        await followUp;
+        await tm.flush();
+        expect(fetchMock.mock.calls.map(exportedNames)).toEqual([["a"], ["a"], ["b"]]);
+        await tm.shutdown();
+      });
+
+      it("beforeExit runs shutdown(), so a backing-off batch is sent at once", async () => {
+        const once = vi.spyOn(process, "once");
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(status(503)).mockResolvedValue(status(200));
+        const tm = telemetry();
+        const onExit = once.mock.calls.find(([event]) => event === "beforeExit")?.[1] as () => void;
+        await tm.span("a", () => 1);
+        await tm.flush().catch(() => {});
+        onExit();
+        await new Promise((r) => setImmediate(r));
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(exportedNames(fetchMock.mock.calls[1])).toEqual(["a"]);
+      });
+
+      it("shutdown() goes on past a rejected batch and rejects with the first error", async () => {
+        const fetchMock = vi
+          .spyOn(globalThis, "fetch")
+          .mockResolvedValueOnce(status(503))
+          .mockResolvedValueOnce(status(400))
+          .mockResolvedValueOnce(status(502));
+        const tm = telemetry();
+        await tm.span("a", () => 1);
+        await tm.flush().catch(() => {});
+        await tm.span("b", () => 2);
+        await expect(tm.shutdown()).rejects.toMatchObject({ status: 400 });
+        expect(fetchMock.mock.calls.slice(1).map(exportedNames)).toEqual([["a"], ["b"]]);
+        expect(drops).toEqual([
+          { count: 1, reason: "rejected", status: 400 },
+          { count: 1, reason: "shutdown", status: 502 },
+        ]);
+      });
+
+      it("shutdown() drops the rest unsent after a retryable failure", async () => {
+        const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(status(503));
+        const tm = telemetry(2);
+        await tm.span("a", () => 1);
+        await tm.flush().catch(() => {});
+        for (const n of ["b", "c", "d", "e"]) await tm.span(n, () => 0);
+        await expect(tm.shutdown()).rejects.toMatchObject({ status: 503 });
+        expect(fetchMock).toHaveBeenCalledTimes(2); // a, then a again; b–e are not tried
+        expect(drops).toEqual([
+          { count: 1, reason: "shutdown", status: 503 },
+          { count: 4, reason: "shutdown" },
+        ]);
+      });
+
       it("shutdown() retries a backing-off batch at once, and drops it if that fails", async () => {
         const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(status(503));
         const tm = telemetry();
@@ -413,15 +617,40 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
         expect(warn).toHaveBeenCalledTimes(1);
         const message = String(warn.mock.calls[0][0]);
         expect(message).toBe(
-          "TrustModel telemetry: dropped 1 span(s) (rejected, HTTP 400). Further drops are counted in droppedSpans until an export succeeds.",
+          "TrustModel telemetry: dropped 1 span(s) (rejected, HTTP 400). Further drops are counted in droppedSpans and not logged until exports recover.",
         );
         expect(message).not.toContain("synthetic-secret");
         await tm.span("ok", () => 0);
-        await tm.flush(); // success ends the episode
+        await tm.flush(); // a success after a failure: the next drop warns again
         await tm.span("x", () => 0);
         await tm.flush().catch(() => {});
         expect(warn).toHaveBeenCalledTimes(2);
         expect(tm.droppedSpans).toBe(3);
+        await tm.shutdown();
+      });
+
+      it("drops on a healthy server warn once, not on every successful export", async () => {
+        const first = held();
+        const third = held();
+        vi.spyOn(globalThis, "fetch")
+          .mockImplementationOnce(() => first.promise)
+          .mockResolvedValueOnce(status(200))
+          .mockImplementationOnce(() => third.promise)
+          .mockResolvedValue(status(200));
+        const tm = telemetry(1, false, 1);
+        await tm.span("a", () => 0); // export starts
+        await tm.span("b", () => 0); // queued
+        await tm.span("c", () => 0); // queue full: dropped, warns
+        first.settle(status(200));
+        await tm.flush(); // b sent
+        await tm.span("d", () => 0); // export starts
+        await tm.span("e", () => 0); // queued
+        await tm.span("f", () => 0); // dropped again, after two successful exports
+        third.settle(status(200));
+        await tm.flush();
+        expect(tm.droppedSpans).toBe(2);
+        expect(warn).toHaveBeenCalledTimes(1);
+        await tm.shutdown();
       });
 
       it("with onDrop, never warns, and a throwing onDrop doesn't break telemetry", async () => {
