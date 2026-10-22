@@ -49,7 +49,7 @@ jobs:
     environment: npm
     permissions:
       contents: read
-      id-token: write # OIDC token for npm Trusted Publishing + provenance
+      id-token: write # OIDC token for npm Trusted Publishing
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -65,8 +65,12 @@ jobs:
               console.error(`::error::npm ${process.argv[1]} is older than 11.15.0`);
               process.exit(1);
             }' "$(npm --version)"
-      - run: npm ci
-      - run: npm stage publish --provenance --access public
+      # This job holds the OIDC token, so no dependency install scripts run here.
+      # `prepublishOnly` still builds dist/ during the stage publish.
+      - run: npm ci --ignore-scripts
+      # No --provenance: npm can't generate it from a private repo, and forcing
+      # it fails the publish. If the repo goes public, npm adds it automatically.
+      - run: npm stage publish --access public
 
   github-release:
     needs: publish
@@ -74,7 +78,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Create GitHub Release
+      # A draft: the version isn't live until it's approved on npm. Publish the
+      # draft after approving; delete it if the staged version is rejected.
+      - name: Create draft GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag --draft
