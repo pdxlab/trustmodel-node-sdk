@@ -5,7 +5,9 @@ before 1.0, a minor bump marks a behaviour change.
 
 ## [Unreleased]
 
-Intended release: **0.4.0** (behaviour changes below).
+## [0.4.0] - 2026-10-22
+
+Behaviour changes below; before 1.0 a minor bump marks them.
 
 ### Added
 - `trustmodel eval-agent --model <name>` sets the model the agent ran on, overriding the
