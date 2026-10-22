@@ -46,6 +46,9 @@ const run = await tm.evaluations.create({
   modelIdentifier: "gpt-4o",
   vendorIdentifier: "openai",
 });
+// Poll until status is "completed", "failed" or "cancelled" (the terminal states).
+// A value that isn't a run id throws validation_error.
+const result = await tm.evaluations.get(run.evaluation_run_id);
 
 // Agent eval — one call, no upload dance (inline trace)
 const agentRun = await tm.agentic.evaluate({

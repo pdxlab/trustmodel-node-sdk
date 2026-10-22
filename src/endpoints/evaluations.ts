@@ -2,6 +2,7 @@
 
 import type { HttpTransport } from "../http.js";
 import type { Evaluation } from "../types.js";
+import { runIdSegment, withRunId } from "./runId.js";
 
 export interface CreateEvaluationParams {
   /** e.g. "gpt-4o". */
@@ -21,9 +22,10 @@ export interface CreateEvaluationParams {
 export class EvaluationsEndpoint {
   constructor(private readonly http: HttpTransport) {}
 
-  /** Start a model evaluation. Returns the created run (poll `get()` for the score). */
+  /** Start a model evaluation. Returns the created run; pass its `evaluation_run_id` to
+   *  `get()` to poll for the score. */
   async create(params: CreateEvaluationParams): Promise<Evaluation> {
-    return this.http.request<Evaluation>("/sdk/v1/evaluate/", {
+    const reply = await this.http.request<Evaluation>("/sdk/v1/evaluate/", {
       method: "POST",
       body: {
         model_identifier: params.modelIdentifier,
@@ -35,12 +37,15 @@ export class EvaluationsEndpoint {
         trigger_source: params.triggerSource ?? "sdk",
       },
     });
+    return withRunId(reply);
   }
 
-  /** Fetch an evaluation run by id. */
-  async get(evaluationId: number | string): Promise<Evaluation> {
-    return this.http.request<Evaluation>(
-      `/sdk/v1/evaluations/${encodeURIComponent(String(evaluationId))}/`,
+  /** Fetch an evaluation run by id. A value that isn't a run id throws `validation_error`. */
+  async get(evaluationId: number | string | bigint): Promise<Evaluation> {
+    return withRunId(
+      await this.http.request<Evaluation>(
+        `/sdk/v1/evaluations/${runIdSegment(evaluationId, "evaluations.get()")}/`,
+      ),
     );
   }
 }

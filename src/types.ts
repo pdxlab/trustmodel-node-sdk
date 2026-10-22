@@ -2,6 +2,9 @@
  *  is the source of truth; these describe the fields the SDK reads/writes. */
 
 export interface Evaluation {
+  /** The run id, as the server names it. */
+  id?: number | string;
+  /** The same run id: the SDK copies it from `id` (TRUS-2304). Pass it to `get()`. */
   evaluation_run_id: number | string;
   status: string;
   overall_score?: number;
@@ -9,6 +12,9 @@ export interface Evaluation {
 }
 
 export interface AgenticEvaluation {
+  /** The run id as `get()`'s reply names it; `evaluate()`'s reply has only `evaluation_run_id`. */
+  id?: number | string;
+  /** The run id. `evaluate()`'s reply sends it; `get()` copies it from `id` (TRUS-2304). */
   evaluation_run_id: number | string;
   status: string;
   message?: string;
