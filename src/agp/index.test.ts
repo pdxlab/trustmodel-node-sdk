@@ -45,6 +45,7 @@ const sentUrl = (i = 0) => fetchMock.mock.calls[i][0] as string;
 beforeEach(() => {
   delete process.env.TRUSTMODEL_EDGE_URL;
   delete process.env.TRUSTMODEL_API_KEY;
+  delete process.env.TRUSTMODEL_ORGANIZATION_ID;
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
 });
@@ -703,11 +704,13 @@ describe("agp.fleet() — customer endpoint (TRUS-1933)", () => {
     await expect(agp().fleet()).resolves.toEqual(AGENTS);
   });
 
-  it("surfaces a missing organization as organization_required, without retrying", async () => {
+  it("without an organization id, sends no X-Organization-ID and surfaces organization_required", async () => {
     fetchMock.mockImplementation(async () =>
       json(400, { error: "organization_required", message: "X-Organization-ID header is required for this endpoint" }),
     );
     const err = await agp({ organizationId: undefined }).fleet().catch((e) => e);
+    const headers = fetchMock.mock.calls[0][1].headers as Record<string, string>;
+    expect(headers["X-Organization-ID"]).toBeUndefined();
     expect(err).toBeInstanceOf(TrustModelError);
     expect(err.status).toBe(400);
     expect(err.message).toMatch(/organization_required/);
@@ -716,7 +719,7 @@ describe("agp.fleet() — customer endpoint (TRUS-1933)", () => {
 
   it("regression: trustScore() still reads the per-slug trust-score endpoint", async () => {
     fetchMock.mockImplementation(async () => json(200, { scores: [] }));
-    await agp().trustScore("synthetic-agent-a", 7);
-    expect(sentUrl()).toBe(`${BASE}/api/v1/agentic/governed-agents/synthetic-agent-a/trust-score/?days=7`);
+    await agp().trustScore("synthetic agent/a", 7);
+    expect(sentUrl()).toBe(`${BASE}/api/v1/agentic/governed-agents/synthetic%20agent%2Fa/trust-score/?days=7`);
   });
 });

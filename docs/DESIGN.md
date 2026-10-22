@@ -173,8 +173,11 @@ autoInit({ apiKey, agentId, domain, frameworks?, serviceName?, environment?, bas
   cert / OTel use the API key (Bearer for REST, `X-API-Key` for OTLP ingest). The client
   accepts an `auth` (client-credentials) option alongside `apiKey` — OAuth wiring is
   slice 4 (or a fast-follow; see §8 Q4).
-- `agp.fleet()` / `agp.trustScore(slug)` → the governed-agent fleet + TrustScore reads
-  (consume the identity hub once TRUS-1694 lands; until then the current endpoints).
+- `agp.fleet()` / `agp.trustScore(slug)` → the governed-agent list + TrustScore reads.
+  `fleet()` calls `GET /api/v1/agentic/governed-agents/`, the lean `{ id, slug, name }`
+  list for the caller's organization. It is not aurora's AGP fleet view
+  (`/api/v1/agp/agents/`, with Edge health), which accepts only service credentials
+  (TRUS-1933). Both move to the identity hub once TRUS-1694 lands.
 
 ## 4. Canonical `agentId` (forward-compat with TRUS-1694)
 
