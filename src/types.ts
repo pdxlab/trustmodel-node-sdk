@@ -65,6 +65,16 @@ export interface Decision {
   [k: string]: unknown;
 }
 
+/** One row of `agp.fleet()`: a governed agent in the caller's organization. */
+export interface GovernedAgent {
+  /** UUID. */
+  id: string;
+  /** The durable per-organization identifier: `decide({ agentId })`, `trustScore(slug)`. */
+  slug: string;
+  name: string;
+  [k: string]: unknown;
+}
+
 /** One trace step (subset of the agentic-trace schema). */
 export interface TraceStep {
   step_type:

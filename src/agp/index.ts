@@ -7,7 +7,7 @@
 
 import type { HttpTransport } from "../http.js";
 import type { ResolvedConfig } from "../config.js";
-import type { Decision } from "../types.js";
+import type { Decision, GovernedAgent } from "../types.js";
 import { TrustModelError } from "../errors.js";
 import { isNetworkOutage } from "../http.js";
 
@@ -142,9 +142,11 @@ export class AgpEndpoint {
     );
   }
 
-  /** Governed-agent fleet (reads the identity hub once TRUS-1694 lands). */
-  async fleet(): Promise<unknown> {
-    return this.http.request("/api/v1/agp/agents/");
+  /** The organization's active governed agents, ordered by name then slug. TRUS-1933:
+   *  `/api/v1/agp/agents/` is Aurora's internal fleet endpoint and accepts only service
+   *  credentials, so it answered 401 to every customer key. */
+  async fleet(): Promise<GovernedAgent[]> {
+    return this.http.request<GovernedAgent[]>("/api/v1/agentic/governed-agents/");
   }
 
   /** TrustScore history for a governed agent by slug. */
