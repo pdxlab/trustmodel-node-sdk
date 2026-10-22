@@ -13,18 +13,32 @@ Consequences a reviewer should hold onto:
 - **Errors are read by someone who cannot see our source.** Message text is
   part of the product.
 
-## decide() fails open, on purpose
+## decide() fails CLOSED by default
 
-When the gateway is unreachable or errors, `decide()` allows. A governance
-outage must not take down the customer's application. Two things follow:
+Verified against `main`, not from memory — an earlier draft of this file had
+it backwards, which would have suppressed the worst regression this repo can
+have.
 
-- Do **not** report the fail-open default as a bug. It was reviewed in depth
-  and approved at `4c15f23`.
-- **Do** report any change that widens what counts as "unreachable", or that
-  makes a *deny* decision fail open. Those are different claims, and the
-  second is a security finding.
+- `failMode` defaults to **`"closed"`** (`src/config.ts:70`).
+- An Edge that *answered* — an HTTP error such as 401 for a revoked key, or a
+  malformed reply — is a **refusal, not an outage**. It throws
+  `edge_refused` and always blocks (`src/agp/index.ts:103-111`).
+- `decide()` returns an allow only when **`failMode === "open"` AND
+  `isNetworkOutage(lastEdgeError)`** — positive evidence that the request
+  never reached anything (`src/agp/index.ts:119`). The result is marked
+  `rule_id: "fail_open"`, `stale: true`.
+- Anything else — a TLS failure, an unknown error — throws
+  `edge_unreachable`. It may never have left the process, so it must not
+  become an allow.
 
-Fail-open changes need outage evidence behind them, not reasoning.
+TRUS-1856 / `4c15f23` made it this way. Report a change to that rule, not its
+existence. In particular, ALWAYS report:
+
+- the default `failMode` changing from `closed`;
+- fail-open triggered by anything other than `isNetworkOutage` — an HTTP
+  status, a malformed reply, a 401;
+- `isNetworkOutage` widening what it accepts;
+- any path where a **deny** becomes an allow.
 
 ## Contract tests
 

@@ -27,11 +27,12 @@ verdict:
 
 paths:
   strict:
-    # decide() FAILS OPEN on gateway errors. That is deliberate — a governance
-    # outage must not take down the customer's application — but it means a
-    # bug here silently allows traffic that policy would have denied. Reviewed
-    # in depth and approved at 4c15f23; any change to the fail-open path or
-    # its conditions needs the same scrutiny.
+    # decide() fails CLOSED by default. It allows only with failMode "open"
+    # AND positive evidence of a network outage (isNetworkOutage); an Edge
+    # that answered with an HTTP error or a malformed reply throws
+    # edge_refused and blocks. TRUS-1856 / 4c15f23 made it so. A regression to
+    # failing open on HTTP errors, or by default, is the worst bug this repo
+    # can ship, which is why the whole directory is strict.
     - "src/agp/**"
     # Credentials and the base URL: where an API key could be logged, sent to
     # the wrong host, or persisted.
