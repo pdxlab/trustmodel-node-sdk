@@ -10,9 +10,14 @@
  *
  *   npm run build && node contract/qa-check.mjs
  *
+ * TRUSTMODEL_CONTRACT_SCOPE: "all" (default; the nightly run here) or "decide"
+ * (aurora-gateway's QA deploy runs this after every deploy). "decide" skips the
+ * evaluation and agentic steps, which start real QA runs and cost credits.
+ *
  * Env: TRUSTMODEL_CONTRACT_BASE_URL, TRUSTMODEL_CONTRACT_API_KEY,
- *      TRUSTMODEL_CONTRACT_ORG_ID, TRUSTMODEL_CONTRACT_EVAL_MODEL,
- *      TRUSTMODEL_CONTRACT_EVAL_VENDOR, TRUSTMODEL_CONTRACT_EVAL_CATEGORY
+ *      TRUSTMODEL_CONTRACT_ORG_ID, TRUSTMODEL_CONTRACT_SCOPE, and for "all":
+ *      TRUSTMODEL_CONTRACT_EVAL_MODEL, TRUSTMODEL_CONTRACT_EVAL_VENDOR,
+ *      TRUSTMODEL_CONTRACT_EVAL_CATEGORY
  */
 import assert from "node:assert/strict";
 import { TrustModelClient } from "../dist/index.js";
@@ -29,6 +34,11 @@ function requireEnv(name) {
   const value = process.env[name];
   if (!value) throw new Error(`${name} is not set`);
   return value;
+}
+
+const scope = process.env.TRUSTMODEL_CONTRACT_SCOPE || "all";
+if (scope !== "all" && scope !== "decide") {
+  throw new Error('TRUSTMODEL_CONTRACT_SCOPE must be "all" or "decide"');
 }
 
 const baseUrl = requireEnv("TRUSTMODEL_CONTRACT_BASE_URL");
@@ -87,39 +97,42 @@ for (const { tool, verdict, ruleId } of EXPECTED) {
   });
 }
 
-await step("evaluations.create() returns a run id that get() can fetch", async () => {
-  const run = await tm.evaluations.create({
-    modelIdentifier: requireEnv("TRUSTMODEL_CONTRACT_EVAL_MODEL"),
-    vendorIdentifier: requireEnv("TRUSTMODEL_CONTRACT_EVAL_VENDOR"),
-    // One category: each costs credits, and the default is all of them.
-    categories: [requireEnv("TRUSTMODEL_CONTRACT_EVAL_CATEGORY")],
-    triggerSource: "sdk-contract-check",
+// Credit-spending steps: nightly only.
+if (scope === "all") {
+  await step("evaluations.create() returns a run id that get() can fetch", async () => {
+    const run = await tm.evaluations.create({
+      modelIdentifier: requireEnv("TRUSTMODEL_CONTRACT_EVAL_MODEL"),
+      vendorIdentifier: requireEnv("TRUSTMODEL_CONTRACT_EVAL_VENDOR"),
+      // One category: each costs credits, and the default is all of them.
+      categories: [requireEnv("TRUSTMODEL_CONTRACT_EVAL_CATEGORY")],
+      triggerSource: "sdk-contract-check",
+    });
+    assert.ok(run.evaluation_run_id != null && run.evaluation_run_id !== "", "no evaluation_run_id");
+    const fetched = await tm.evaluations.get(run.evaluation_run_id);
+    assert.equal(String(fetched.id ?? fetched.evaluation_run_id), String(run.evaluation_run_id));
   });
-  assert.ok(run.evaluation_run_id != null && run.evaluation_run_id !== "", "no evaluation_run_id");
-  const fetched = await tm.evaluations.get(run.evaluation_run_id);
-  assert.equal(String(fetched.id ?? fetched.evaluation_run_id), String(run.evaluation_run_id));
-});
 
-await step("agentic.evaluate() accepts an inline trace", async () => {
-  const run = await tm.agentic.evaluate({
-    governedAgent: AGENT_ID,
-    agentFramework: "custom",
-    agentModel: "synthetic-model",
-    triggerSource: "sdk-contract-check",
-    trace: {
-      goal: "Synthetic contract-check run",
-      name: "sdk-contract-check",
-      steps: [
-        { step_type: "thought", content: "Synthetic step." },
-        { step_type: "final_answer", content: "Done." },
-      ],
-    },
+  await step("agentic.evaluate() accepts an inline trace", async () => {
+    const run = await tm.agentic.evaluate({
+      governedAgent: AGENT_ID,
+      agentFramework: "custom",
+      agentModel: "synthetic-model",
+      triggerSource: "sdk-contract-check",
+      trace: {
+        goal: "Synthetic contract-check run",
+        name: "sdk-contract-check",
+        steps: [
+          { step_type: "thought", content: "Synthetic step." },
+          { step_type: "final_answer", content: "Done." },
+        ],
+      },
+    });
+    // A 400 on the inline path makes the SDK fall back to upload; that fallback
+    // would hide exactly the drift this check exists to catch.
+    assert.ok(!calls.some((c) => c.path.endsWith("/sdk/v1/agentic/upload-url/")), "inline trace was rejected; SDK fell back to upload");
+    assert.ok(run.evaluation_run_id != null && run.evaluation_run_id !== "", "no evaluation_run_id");
   });
-  // A 400 on the inline path makes the SDK fall back to upload; that fallback
-  // would hide exactly the drift this check exists to catch.
-  assert.ok(!calls.some((c) => c.path.endsWith("/sdk/v1/agentic/upload-url/")), "inline trace was rejected; SDK fell back to upload");
-  assert.ok(run.evaluation_run_id != null && run.evaluation_run_id !== "", "no evaluation_run_id");
-});
+}
 
 const failed = results.filter((r) => !r.ok).length;
 console.log(`\n${results.length - failed}/${results.length} passed`);
