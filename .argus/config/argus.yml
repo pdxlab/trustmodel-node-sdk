@@ -1,0 +1,54 @@
+# Argus configuration for trustmodel-node-sdk.
+#
+# This is a CUSTOMER-INSTALLED npm package. A mistake ships to whoever runs
+# `npm install` next and cannot be rolled back from our side, which makes
+# api-compat and the fail-open path the two dimensions that matter most here.
+
+skills:
+  - security
+  - data-protection
+  - correctness
+  - concurrency
+  - performance
+  - api-compat
+
+gate: major
+
+verdict:
+  # false, not true: GITHUB_TOKEN cannot submit approving reviews unless the
+  # org lets ANY workflow token approve (TRUS-2326, open). Left at true, every
+  # CLEAN PR would raise on `gh pr review --approve` and the no-review guard
+  # would turn the check red.
+  allow_approve: false
+  on_findings: request_changes
+  never_approve_authors:
+    - "dependabot[bot]"
+    - "renovate[bot]"
+
+paths:
+  strict:
+    # decide() FAILS OPEN on gateway errors. That is deliberate — a governance
+    # outage must not take down the customer's application — but it means a
+    # bug here silently allows traffic that policy would have denied. Reviewed
+    # in depth and approved at 4c15f23; any change to the fail-open path or
+    # its conditions needs the same scrutiny.
+    - "src/agp/**"
+    # Credentials and the base URL: where an API key could be logged, sent to
+    # the wrong host, or persisted.
+    - "src/client.ts"
+    - "src/config.ts"
+    # The published API surface. This is an SDK — a breaking change here is a
+    # breaking change in every customer's build.
+    - "src/index.ts"
+    - "src/endpoints/**"
+    - "contract/aurora.json"
+  skip:
+    - "CHANGELOG.md"
+    - "package-lock.json"
+    - "**/*.snap"
+
+limits:
+  max_inline_comments: 15
+  max_diff_lines: 4000
+
+model: ""
