@@ -1,9 +1,15 @@
 name: Release
 
-# Stages @trustmodel/sdk on npm when a vX.Y.Z tag is pushed.
-# No npm token: npm trusts this workflow + the `npm` environment (Trusted Publishing,
-# OIDC). The version only goes live once a maintainer approves the staged package
-# with 2FA (npmjs.com → Staged Packages, or `npm stage approve <stage-id>`).
+# Publishes @trustmodel/sdk to npm when a vX.Y.Z tag is pushed. No npm login and no
+# npm token: npm trusts this workflow + the `npm` environment (Trusted Publishing, OIDC).
+#
+# Who can release is decided on GitHub, so these must all stay in place:
+# - Tag ruleset `release-tags`: only repository admins can create, move or delete v* tags.
+# - Environment `npm`: deployments only from v* tags, so a workflow edited on a branch
+#   can't get the OIDC token npm accepts.
+# - The verify job: the tag must be on main (which needs a code-owner review) and match
+#   package.json, and typecheck, build and tests must pass.
+# - npm Trusted Publisher: pdxlab/trustmodel-node-sdk, release.yml, environment npm.
 
 on:
   push:
@@ -56,21 +62,35 @@ jobs:
         with:
           node-version: "24"
           registry-url: https://registry.npmjs.org
-      - name: npm supports staged publishing
-        # `npm stage` needs npm >= 11.15.0.
+      - name: npm supports Trusted Publishing
+        # OIDC publishing needs npm >= 11.5.1.
         run: |
           node -e '
-            const [maj, min] = process.argv[1].split(".").map(Number);
-            if (maj < 11 || (maj === 11 && min < 15)) {
-              console.error(`::error::npm ${process.argv[1]} is older than 11.15.0`);
+            const [maj, min, patch] = process.argv[1].split(".").map(Number);
+            if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && patch < 1)))) {
+              console.error(`::error::npm ${process.argv[1]} is older than 11.5.1`);
               process.exit(1);
             }' "$(npm --version)"
-      # This job holds the OIDC token, so no dependency install scripts run here.
-      # `prepublishOnly` still builds dist/ during the stage publish.
+      # This job holds the OIDC token, so no dependency or lifecycle scripts run here:
+      # dist/ is built by `tsc` directly, and the publish skips `prepublishOnly`.
+      # Building first also means npm finds bin/dist/cli.js when it reads package.json.
       - run: npm ci --ignore-scripts
+      - run: npm run build
       # No --provenance: npm can't generate it from a private repo, and forcing
       # it fails the publish. If the repo goes public, npm adds it automatically.
-      - run: npm stage publish --access public
+      - run: npm publish --access public --ignore-scripts
+      - name: Published version is on the registry
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          for i in 1 2 3 4 5 6; do
+            if [ "$(npm view "@trustmodel/sdk@$version" version 2>/dev/null)" = "$version" ]; then
+              echo "@trustmodel/sdk@$version is live"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::@trustmodel/sdk@$version not visible on npm after publishing"
+          exit 1
 
   github-release:
     needs: publish
@@ -78,9 +98,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      # A draft: the version isn't live until it's approved on npm. Publish the
-      # draft after approving; delete it if the staged version is rejected.
-      - name: Create draft GitHub Release
+      # Runs only after the npm publish succeeded, so the release matches what's live.
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag --draft
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
