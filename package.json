@@ -1,7 +1,7 @@
 {
   "name": "@trustmodel/sdk",
   "version": "0.4.0",
-  "description": "Official TypeScript/Node SDK for TrustModel \u2014 AI trust evaluation, OTel telemetry, and agent governance (AGP).",
+  "description": "Official TypeScript/Node SDK for TrustModel — AI trust evaluation, OTel telemetry, and agent governance (AGP).",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -95,6 +95,6 @@
     "vitest": "^2.1.8"
   },
   "bin": {
-    "trustmodel": "./dist/cli.js"
+    "trustmodel": "dist/cli.js"
   }
 }

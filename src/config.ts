@@ -1,5 +1,6 @@
 /** Client configuration + per-environment base URLs (parity with the Python SDK). */
 
+import pkg from "../package.json" with { type: "json" };
 import { TrustModelError } from "./errors.js";
 
 export type Environment = "production" | "qa" | "local";
@@ -49,7 +50,10 @@ export interface ResolvedConfig {
   userAgent: string;
 }
 
-const SDK_VERSION = "0.2.0";
+/** Read from package.json so the User-Agent and telemetry scope can't drift from the
+ *  published version. The `with { type: "json" }` attribute is required: Node 22+
+ *  refuses to load a JSON import without it. */
+export const SDK_VERSION: string = pkg.version;
 
 /** Merge options with env vars and defaults into a resolved config. */
 export function resolveConfig(opts: TrustModelClientOptions = {}): ResolvedConfig {
