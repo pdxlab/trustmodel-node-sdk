@@ -16,6 +16,22 @@ import { isNetworkOutage } from "../http.js";
  *  client-wide 60 s timeout. */
 const EDGE_TIMEOUT_MS = 5_000;
 
+/** What the server's `<slug:slug>` route converter matches: ASCII letters, digits, `-`
+ *  and `_`. Parity with the Python SDK's `validate_slug` (TRUS-2342). */
+const SLUG = /^[-a-zA-Z0-9_]+$/;
+
+/** The slug as a URL path segment. Anything the server route would not match throws
+ *  `validation_error` before a request: `encodeURIComponent` leaves "." and "..", which
+ *  `fetch` resolves to another endpoint (`boundPolicy("..")` requested
+ *  `/api/v1/guardrails/policy/`). The message never repeats the value. */
+function slugSegment(v: unknown, method: string): string {
+  if (typeof v === "string" && SLUG.test(v)) return v;
+  throw new TrustModelError(
+    `${method}: \`slug\` must be non-empty and contain only letters, numbers, underscores, and hyphens`,
+    { code: "validation_error" },
+  );
+}
+
 export interface DecideParams {
   /** Tool/action being gated, e.g. "send_email". */
   tool: string;
@@ -138,7 +154,7 @@ export class AgpEndpoint {
   /** The policy envelope bound to a governed agent. */
   async boundPolicy(slug: string): Promise<unknown> {
     return this.http.request(
-      `/api/v1/guardrails/agents/${encodeURIComponent(slug)}/policy/`,
+      `/api/v1/guardrails/agents/${slugSegment(slug, "agp.boundPolicy()")}/policy/`,
     );
   }
 
@@ -149,11 +165,19 @@ export class AgpEndpoint {
     return this.http.request<GovernedAgent[]>("/api/v1/agentic/governed-agents/");
   }
 
-  /** TrustScore history for a governed agent by slug. */
+  /** TrustScore history for a governed agent by slug, over the last `days` days (1-90,
+   *  the range the server accepts). */
   async trustScore(slug: string, days = 30): Promise<unknown> {
-    return this.http.request(
-      `/api/v1/agentic/governed-agents/${encodeURIComponent(slug)}/trust-score/?days=${days}`,
-    );
+    const segment = slugSegment(slug, "agp.trustScore()");
+    // A JavaScript caller can pass any value; "30&x=1" used to add a query parameter.
+    if (typeof days !== "number" || !Number.isInteger(days) || days < 1 || days > 90) {
+      throw new TrustModelError(
+        "agp.trustScore(): `days` must be an integer from 1 to 90",
+        { code: "validation_error" },
+      );
+    }
+    const query = new URLSearchParams({ days: String(days) });
+    return this.http.request(`/api/v1/agentic/governed-agents/${segment}/trust-score/?${query}`);
   }
 }
 

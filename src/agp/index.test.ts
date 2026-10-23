@@ -719,7 +719,66 @@ describe("agp.fleet() — customer endpoint (TRUS-1933)", () => {
 
   it("regression: trustScore() still reads the per-slug trust-score endpoint", async () => {
     fetchMock.mockImplementation(async () => json(200, { scores: [] }));
-    await agp().trustScore("synthetic agent/a", 7);
-    expect(sentUrl()).toBe(`${BASE}/api/v1/agentic/governed-agents/synthetic%20agent%2Fa/trust-score/?days=7`);
+    // A slug the server route can't match is now rejected before the request (TRUS-2342).
+    await agp().trustScore("synthetic-agent-a", 7);
+    expect(sentUrl()).toBe(`${BASE}/api/v1/agentic/governed-agents/synthetic-agent-a/trust-score/?days=7`);
+  });
+});
+
+describe("agp slug and days never redirect the request (TRUS-2342)", () => {
+  // Every input below is synthetic. `fetch` resolves "." and ".." segments, so before
+  // this fix boundPolicy("..") requested /api/v1/guardrails/policy/.
+  const BAD_SLUGS: unknown[] = ["..", ".", "a/b", "x?y=1", "x#y", " a", "a ", "", "a\n", "café", "%2e%2e", undefined, null, 1, {}];
+  const expectRejected = async (p: Promise<unknown>, method: string) => {
+    const err = await p.catch((e) => e);
+    expect(err).toBeInstanceOf(TrustModelError);
+    expect(err.code).toBe("validation_error");
+    expect(err.message).toContain(method);
+    return err as TrustModelError;
+  };
+
+  it("boundPolicy() sends a valid slug unchanged", async () => {
+    fetchMock.mockImplementation(async () => json(200, {}));
+    await agp().boundPolicy("synthetic-agent_1");
+    expect(sentUrl()).toBe(`${BASE}/api/v1/guardrails/agents/synthetic-agent_1/policy/`);
+  });
+
+  it("trustScore() sends a valid slug and the default 30 days", async () => {
+    fetchMock.mockImplementation(async () => json(200, {}));
+    await agp().trustScore("synthetic-agent_1");
+    expect(sentUrl()).toBe(`${BASE}/api/v1/agentic/governed-agents/synthetic-agent_1/trust-score/?days=30`);
+  });
+
+  it.each([1, 30, 90])("trustScore() sends days=%i", async (days) => {
+    fetchMock.mockImplementation(async () => json(200, {}));
+    await agp().trustScore("a", days);
+    expect(sentUrl()).toBe(`${BASE}/api/v1/agentic/governed-agents/a/trust-score/?days=${days}`);
+  });
+
+  it.each(BAD_SLUGS)("boundPolicy(%j) is a validation_error with no request", async (slug) => {
+    await expectRejected(agp().boundPolicy(slug as string), "agp.boundPolicy()");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(BAD_SLUGS)("trustScore(%j) is a validation_error with no request", async (slug) => {
+    await expectRejected(agp().trustScore(slug as string), "agp.trustScore()");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([0, -1, 91, 1.5, NaN, Infinity, "30", "30&x=1", null])(
+    "trustScore(\"a\", %j) is a validation_error with no request",
+    async (days) => {
+      await expectRejected(agp().trustScore("a", days as number), "agp.trustScore()");
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("the error never repeats the rejected value", async () => {
+    const slug = "../synthetic-secret-path";
+    const slugErr = await expectRejected(agp().boundPolicy(slug), "agp.boundPolicy()");
+    expect(slugErr.message).not.toContain(slug);
+    expect(inspect(slugErr)).not.toContain("synthetic-secret-path");
+    const daysErr = await expectRejected(agp().trustScore("a", "30&x=1" as unknown as number), "agp.trustScore()");
+    expect(daysErr.message).not.toContain("x=1");
   });
 });
