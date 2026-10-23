@@ -33,6 +33,7 @@ export {
   autoInit,
   otlpTracesUrl,
   type AutoInitOptions,
+  type DroppedSpans,
   type Telemetry,
   type SpanAttributeValue,
 } from "./telemetry/autoInit.js";

@@ -96,6 +96,30 @@ const answer = await tm.span("llm.call", async () => callOpenAI(prompt), { model
 await tm.flush();      // send buffered spans (also auto-flushes on a timer + on exit)
 ```
 
+**Delivery is best-effort, and telemetry doesn't block your agent's own work.** Each
+export times out after 10 s. A network error, a timeout or HTTP 429/500/502/503/504 is
+retried on later flushes with back-off, up to 5 attempts; `Retry-After` is honoured on 429
+and 503. Any other error status drops the batch. Spans wait in a queue of `maxQueueSize`
+(default 2048) and are sent `maxBufferedSpans` (default 100) per request. A span that
+finishes while the queue is full is dropped. Count drops with `onDrop`; without it, the
+SDK writes one `console.warn`, and another only after exports recover from a failure:
+
+```ts
+const tm = autoInit({
+  apiKey: process.env.TRUSTMODEL_API_KEY!,
+  agentId: "my-agent",
+  domain: "general_ai",
+  onDrop: ({ count, reason, status }) => metrics.increment("tm.spans_dropped", count, { reason, status }),
+});
+
+tm.droppedSpans;       // total dropped so far
+await tm.shutdown();   // waits for the export in flight, then one last try (see below)
+```
+
+Each request is limited to 10 s. With a receiver that never answers, `shutdown()` takes up
+to about 20 s: the export in flight, then one last attempt. With a slow one, it takes one
+request per `maxBufferedSpans` spans queued. Allow for that in a SIGTERM handler.
+
 ### Automatic instrumentation (openai / anthropic / langchain)
 
 Opt-in, zero-code capture via OpenInference — install the OTel + instrumentor peers, then:

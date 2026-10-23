@@ -13,6 +13,11 @@ Intended release: **0.4.0** (behaviour changes below).
   blank, another option, over 200 characters), or in the `--model=<name>` form, is an
   error, checked before anything is read or sent. The CLI summary has a `▶ model:` line,
   and `--dry-run` shows `agent_model` in the trace (TRUS-2274).
+- `autoInit()` options `onDrop` (called with `{ count, reason, status? }` when spans are
+  dropped; `reason` is `"rejected"`, `"retry_budget_exhausted"`, `"buffer_full"` or
+  `"shutdown"`) and `maxQueueSize`; `tm.droppedSpans`, the total dropped so far; and the
+  `DroppedSpans` type, from the package root and `@trustmodel/sdk/telemetry`
+  (TRUS-2345).
 
 ### Fixed
 - `evaluations.create()` and `evaluations.get()` set `evaluation_run_id` from the
@@ -78,6 +83,13 @@ Intended release: **0.4.0** (behaviour changes below).
   span in it twice, and each further failure doubled the copies again, up to
   `maxBufferedSpans`. The copies also pushed newer spans out of the buffer, so those
   were never sent. A network error was already put back once (TRUS-2299).
+- `autoInit()` no longer stops delivering spans behind a batch the server always rejects.
+  Before, a failed batch went back to the front of the buffer on every error, so one
+  rejected batch blocked every later span until the process exited, and each retry
+  pushed newer spans out. A rejected batch is now dropped and later spans are sent
+  (TRUS-2345).
+- `autoInit()` no longer sends a request per `flush()` while the server is down. A
+  failed batch waits out its back-off, and flushes during it send nothing (TRUS-2345).
 
 ### Changed — check these before upgrading
 - **`evaluations.get()` and `agentic.get()` throw `TrustModelError` `validation_error`,
@@ -150,6 +162,46 @@ Intended release: **0.4.0** (behaviour changes below).
   `policy_version`. Enforce on `verdict`.
 - `agentId` must be a non-blank string when Aurora will be called (whitespace-only was
   sent and rejected by Aurora with a 400).
+- **`autoInit()` retries only what can succeed later** (TRUS-2345). The policy is
+  modelled on OpenTelemetry's OTLP/HTTP exporter:
+  - A network error, a timeout, or HTTP 429, 500, 502, 503 or 504 is retried on a later
+    flush, after a back-off of 1 s × 1.5ⁿ (±20%). On 429 and 503 a `Retry-After` header
+    (whole seconds or an HTTP date) sets the wait instead, capped at 60 s.
+  - After 5 attempts in total the batch is dropped.
+  - **Any other status (400, 401, 403, 413, 501…) drops the batch at once.** Before,
+    every failure was retried, without limit.
+  - Differences from OpenTelemetry: 500 is retried, because the TrustModel API answers
+    500 for a transient ingest failure and ingest is idempotent per span; OTel reads
+    `Retry-After` on all four of its retryable statuses, with no cap.
+- **Each export times out after 10 s** (OTel's default) and counts as a network error,
+  so it is retried. Before, there was no timeout.
+- **A full queue drops the incoming span**, not a queued one, as OpenTelemetry's
+  `BatchSpanProcessor` does. The new `maxQueueSize` option sets how many spans can wait
+  (default 2048, or `maxBufferedSpans` if larger). `maxBufferedSpans` keeps its default
+  of 100 and now also sets how many spans go in one request, so a large queue is sent in
+  several requests.
+- **`maxBufferedSpans` must be a whole number of at least 1, and `maxQueueSize` at least
+  `maxBufferedSpans`**, or `autoInit()` throws `TrustModelError` with
+  `code: "config_error"`. Before, `0` sent every span on its own, and `NaN` turned
+  automatic flushing off.
+- **Dropped spans are reported**, through the new `onDrop` option or a `console.warn`.
+  Without `onDrop`, the SDK prints one warning naming the count, the reason and the HTTP
+  status, never span content. It prints again only after a failed export is followed by
+  a successful one.
+- **One export at a time.** `flush()` during an export waits for it, then sends what was
+  recorded meanwhile; concurrent callers share that second export.
+- **`flush()` while a batch is backing off resolves without sending.** It still rejects
+  (`otlp_export_failed` with `status`, or `otlp_network_error`) when the export it makes
+  fails, as before.
+- **`shutdown()` waits for the export in flight**, then tries what is left once, without
+  waiting out the back-off. Before, it could return while an export was still running.
+  - A batch the server rejects is dropped as `rejected`, and the rest is still tried.
+  - After a retryable failure, the rest is dropped as `"shutdown"` without being sent, so
+    shutdown takes at most one more timeout.
+  - `shutdown()` rejects with the first error.
+- **On `beforeExit` (Node), `autoInit()` now runs `shutdown()` instead of `flush()`**.
+  So a batch that is backing off is tried once more at exit and then dropped, and the
+  flush timer stops.
 
 ### Known divergence from the Python SDK
 - **Aurora unavailable.** Python 3.9.0 (TRUS-2159) applies `fail_mode` to Aurora
