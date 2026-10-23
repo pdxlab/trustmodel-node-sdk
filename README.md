@@ -155,7 +155,7 @@ The **dependency-free** `autoInit()` above needs none of these — it's the edge
 | `organizationId` | `TRUSTMODEL_ORGANIZATION_ID` | — (→ `X-Organization-ID`) |
 | `edgeUrl` | `TRUSTMODEL_EDGE_URL` | — (guardrails Edge; absolute `http(s)` URL with no credentials, query or fragment) |
 | `timeoutMs` | — | `60000` (100–2147483647 ms) |
-| `failMode` | — | `closed`. `open` allows a call only when Edge is unreachable due to a network outage and there is no Aurora fallback |
+| `failMode` | — | `closed`. `open` allows a call only when Edge is unreachable due to a network outage and there is no Aurora fallback. A service-name `edgeUrl` throws `edge_unreachable` while Edge restarts instead; see [Running with `failMode: "open"`](#running-with-failmode-open) |
 
 Auth is `Authorization: Bearer <apiKey>` plus `X-Organization-ID`, identical to the Python
 SDK's API-key mode. The Node SDK does not yet support OAuth client credentials, so the
@@ -171,6 +171,60 @@ SDK's API-key mode. The Node SDK does not yet support OAuth client credentials, 
 | `edge_refused` | Edge answered with an HTTP error or a malformed reply, and there's no Aurora fallback | Never |
 | `edge_unreachable` | Edge gave no answer, and either `failMode` is `closed` or there's no evidence of a network outage | `failMode: "open"` returns `{ verdict: "allow", rule_id: "fail_open", stale: true }` instead, only on a network outage |
 | `network_error` | Aurora couldn't be reached | Never (see the CHANGELOG divergence note) |
+
+### Running with `failMode: "open"`
+
+`failMode` only matters for an Edge-only client: `edgeUrl` set and no API key. With an API
+key, an Edge failure falls back to Aurora, which makes the decision, and `failMode` never
+applies. For an Edge-only client, `failMode: "open"` turns only an Edge **outage** into an
+allow:
+
+| Edge failure | `decide()` with `failMode: "open"` |
+|---|---|
+| Connection refused, reset or aborted, or the socket broke or closed; a timeout, including the SDK's own Edge timeout; a temporary DNS failure (`EAI_AGAIN`); host or network unreachable | Returns `{ verdict: "allow", rule_id: "fail_open", stale: true }` |
+| Anything else with no HTTP answer: a host name that doesn't exist (`ENOTFOUND`), a TLS verification failure, a port `fetch` refuses, an error with no cause code | Throws `edge_unreachable` |
+| Edge answered with an HTTP error, or with a malformed reply | Throws `edge_refused` |
+
+The outage cause codes are `ECONNREFUSED`, `ECONNRESET`, `ECONNABORTED`, `EPIPE`,
+`ETIMEDOUT`, `EAI_AGAIN`, `EHOSTUNREACH`, `ENETUNREACH`, `UND_ERR_CONNECT_TIMEOUT`,
+`UND_ERR_HEADERS_TIMEOUT`, `UND_ERR_BODY_TIMEOUT`, `UND_ERR_SOCKET` and `UND_ERR_CLOSED`.
+
+**Alert on fail-open allows.** An `edgeUrl` with the wrong port on a reachable host gets a
+refused connection, which the SDK can't tell apart from a restarting Edge. Every call is
+then allowed with no policy decision, and the SDK logs nothing. Count decisions with
+`rule_id === "fail_open"`, and alert when the count stays above zero for longer than an
+Edge restart takes: Edge is down, or `edgeUrl` points at the wrong port.
+
+```ts
+const decision = await tm.agp.decide({ tool: "send_email", args, agentId: "my-agent" });
+if (decision.rule_id === "fail_open") {
+  metrics.increment("trustmodel.decide.fail_open"); // allowed without a policy decision
+}
+```
+
+Match on `rule_id`, not `stale`: Edge also sets `stale: true` when it decides from a cached
+policy it couldn't refresh.
+
+**Service-name Edge URLs throw during a restart.** With Docker Compose, or anywhere Edge's
+host name stops resolving while it restarts, `http://trustmodel-edge:8787` fails with
+`ENOTFOUND`. That is also what a mistyped host gives on every call, so it isn't treated as
+an outage: `decide()` throws `edge_unreachable` instead of failing open. Expect these
+exceptions during an Edge restart, and treat them like any refusal: block the action and
+retry later.
+
+```ts
+import { TrustModelError } from "@trustmodel/sdk";
+
+let decision;
+try {
+  decision = await tm.agp.decide({ tool: "send_email", args, agentId: "my-agent" });
+} catch (err) {
+  if (err instanceof TrustModelError && (err.code === "edge_unreachable" || err.code === "edge_refused")) {
+    return retryLater(call); // no policy decision: don't run the tool
+  }
+  throw err;
+}
+```
 
 ## License
 

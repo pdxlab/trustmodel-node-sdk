@@ -123,10 +123,18 @@ Intended release: **0.4.0** (behaviour changes below).
   - Edge gave no answer for another reason → `code: "edge_unreachable"`. That covers a
     TLS verification failure (which can mean interception), a host name that does not
     resolve (`ENOTFOUND`, what a typo produces on every call), and a port `fetch`
-    refuses.
+    refuses. It also covers a service-name `edgeUrl` such as
+    `http://trustmodel-edge:8787` while Edge restarts under Docker Compose, because the
+    name stops resolving: `failMode: "open"` callers see `edge_unreachable` in that window
+    instead of an allow. Treat it like any refusal: block the action and retry later
+    (TRUS-2297).
 
   Before, any Edge error under `"open"` returned allow, so a revoked Edge credential or a
   single typo silently disabled the guardrail.
+
+  A wrong port on a reachable host still fails open, because a refused connection looks
+  like a restarting Edge. Alert on decisions with `rule_id: "fail_open"`; the README
+  section on running with `failMode: "open"` has an example (TRUS-2297).
 - A fail-open decision is `{ verdict: "allow", rule_id: "fail_open", stale: true }`; the
   `reason: "edge_unreachable_fail_open"` string is gone. Match on `rule_id`.
 - `decide()` throws `TrustModelError` with `code: "validation_error"` (and no `status`)
