@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import pkg from "../../package.json" with { type: "json" };
 import { autoInit, otlpTracesUrl } from "./autoInit.js";
 
 describe("autoInit telemetry (dependency-free OTLP)", () => {
@@ -44,6 +45,10 @@ describe("autoInit telemetry (dependency-free OTLP)", () => {
     const agentId = attrs.find((a: { key: string }) => a.key === "trustmodel.agent_id");
     expect(agentId.value.stringValue).toBe("sophia-agent");
     expect(body.resourceSpans[0].scopeSpans[0].spans[0].name).toBe("llm.call");
+    expect(body.resourceSpans[0].scopeSpans[0].scope).toEqual({
+      name: "@trustmodel/sdk",
+      version: pkg.version,
+    });
 
     await tm.shutdown();
   });

@@ -1,11 +1,19 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { resolveConfig, ENVIRONMENT_URLS } from "./config.js";
+import pkg from "../package.json" with { type: "json" };
+import { resolveConfig, ENVIRONMENT_URLS, SDK_VERSION } from "./config.js";
 
 describe("resolveConfig", () => {
   beforeEach(() => {
     delete process.env.TRUSTMODEL_API_KEY;
     delete process.env.TRUSTMODEL_BASE_URL;
     delete process.env.TRUSTMODEL_ORGANIZATION_ID;
+  });
+
+  it("reports the package.json version in the User-Agent", () => {
+    expect(SDK_VERSION).toBe(pkg.version);
+    expect(resolveConfig().userAgent).toBe(
+      `trustmodel-node-sdk/${pkg.version} (+https://trustmodel.ai)`,
+    );
   });
 
   it("defaults to the production base URL", () => {

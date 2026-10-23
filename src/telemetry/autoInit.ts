@@ -13,7 +13,7 @@
  *  capture of openai/anthropic/langchain, use `enableAutoInstrumentation()` (instrumentors.ts)
  *  — the opt-in full-OTel/OpenInference tier. */
 
-import { ENVIRONMENT_URLS, type Environment } from "../config.js";
+import { ENVIRONMENT_URLS, SDK_VERSION, type Environment } from "../config.js";
 import { MissingApiKeyError, TrustModelError } from "../errors.js";
 import { networkFailureSummary } from "../http.js";
 
@@ -258,7 +258,7 @@ export function autoInit(opts: AutoInitOptions): Telemetry {
           resource: { attributes: toOtlpAttrs(resourceAttrs) },
           scopeSpans: [
             {
-              scope: { name: "@trustmodel/sdk", version: "0.2.0" },
+              scope: { name: "@trustmodel/sdk", version: SDK_VERSION },
               spans: batch.map((s) => ({
                 traceId: s.traceId,
                 spanId: s.spanId,

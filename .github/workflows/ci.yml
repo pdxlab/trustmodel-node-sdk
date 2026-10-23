@@ -24,6 +24,10 @@ jobs:
         run: npm run typecheck
       - name: Build
         run: npm run build
+      - name: Import the built package
+        # vitest loads JSON itself, so the tests pass even when dist/ crashes on load
+        # (e.g. a JSON import without `with { type: "json" }`). Only this catches it.
+        run: node -e 'Promise.all([import("./dist/index.js"), import("./dist/telemetry/autoInit.js")])'
       - name: Test
         run: npm test
 

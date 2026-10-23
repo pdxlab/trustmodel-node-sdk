@@ -5,7 +5,9 @@ before 1.0, a minor bump marks a behaviour change.
 
 ## [Unreleased]
 
-Intended release: **0.4.0** (behaviour changes below).
+## [0.4.0] - 2026-10-22
+
+Behaviour changes below; before 1.0 a minor bump marks them.
 
 ### Added
 - `trustmodel eval-agent --model <name>` sets the model the agent ran on, overriding the
@@ -20,6 +22,9 @@ Intended release: **0.4.0** (behaviour changes below).
   (TRUS-2345).
 
 ### Fixed
+- The `User-Agent` header and the telemetry scope `version` report the installed
+  package version. Both were hard-coded to `0.2.0`, so every release since reported
+  itself as 0.2.0 (TRUS-2296).
 - `evaluations.create()` and `evaluations.get()` set `evaluation_run_id` from the
   server's `id`, so `evaluations.get(run.evaluation_run_id)` reaches the run. Before, the
   field the types promised was never set, and the follow-up requested
