@@ -45,6 +45,7 @@ const sentUrl = (i = 0) => fetchMock.mock.calls[i][0] as string;
 beforeEach(() => {
   delete process.env.TRUSTMODEL_EDGE_URL;
   delete process.env.TRUSTMODEL_API_KEY;
+  delete process.env.TRUSTMODEL_ORGANIZATION_ID;
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
 });
@@ -672,5 +673,53 @@ describe("agp.decide() — Aurora's org fail-mode reply (no policy loaded)", () 
     const d = await agp().decide(call);
     expect(d).toMatchObject({ verdict: decision, policy_action: decision, reason: "no_policy_org_default", rule_id: "", policy_id: null, stale: false, source: "aurora" });
     expect(d.enforcement_mode).toBeUndefined();
+  });
+});
+
+describe("agp.fleet() — customer endpoint (TRUS-1933)", () => {
+  const AGENTS = [
+    { id: "00000000-0000-4000-8000-000000000001", slug: "synthetic-agent-a", name: "Alpha" },
+    { id: "00000000-0000-4000-8000-000000000002", slug: "synthetic-agent-b", name: "Beta" },
+  ];
+
+  it("GETs /api/v1/agentic/governed-agents/, not the internal /api/v1/agp/agents/", async () => {
+    fetchMock.mockImplementation(async () => json(200, AGENTS));
+    await agp().fleet();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sentUrl()).toBe(`${BASE}/api/v1/agentic/governed-agents/`);
+    expect(fetchMock.mock.calls[0][1].method).toBe("GET");
+  });
+
+  it("sends the customer credentials and X-Organization-ID, never Host-Server", async () => {
+    fetchMock.mockImplementation(async () => json(200, AGENTS));
+    await agp().fleet();
+    const headers = fetchMock.mock.calls[0][1].headers as Record<string, string>;
+    expect(headers["Authorization"]).toBe("Bearer tm-test");
+    expect(headers["X-Organization-ID"]).toBe("org-1");
+    expect(Object.keys(headers).map((h) => h.toLowerCase())).not.toContain("host-server");
+  });
+
+  it("returns the agents as the server lists them", async () => {
+    fetchMock.mockImplementation(async () => json(200, AGENTS));
+    await expect(agp().fleet()).resolves.toEqual(AGENTS);
+  });
+
+  it("without an organization id, sends no X-Organization-ID and surfaces organization_required", async () => {
+    fetchMock.mockImplementation(async () =>
+      json(400, { error: "organization_required", message: "X-Organization-ID header is required for this endpoint" }),
+    );
+    const err = await agp({ organizationId: undefined }).fleet().catch((e) => e);
+    const headers = fetchMock.mock.calls[0][1].headers as Record<string, string>;
+    expect(headers["X-Organization-ID"]).toBeUndefined();
+    expect(err).toBeInstanceOf(TrustModelError);
+    expect(err.status).toBe(400);
+    expect(err.message).toMatch(/organization_required/);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("regression: trustScore() still reads the per-slug trust-score endpoint", async () => {
+    fetchMock.mockImplementation(async () => json(200, { scores: [] }));
+    await agp().trustScore("synthetic agent/a", 7);
+    expect(sentUrl()).toBe(`${BASE}/api/v1/agentic/governed-agents/synthetic%20agent%2Fa/trust-score/?days=7`);
   });
 });

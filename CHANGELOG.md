@@ -54,6 +54,13 @@ Intended release: **0.4.0** (behaviour changes below).
   `redactions` taken out of `evidence`. They were `undefined` before (TRUS-1856).
 - With `failMode: "open"`, an Edge failure no longer skips an available Aurora fallback
   (TRUS-2167).
+- `agp.fleet()` lists the organization's governed agents. It called
+  `/api/v1/agp/agents/`, Aurora's internal fleet endpoint, which accepts only service
+  credentials, so every customer got `401 missing or invalid Host-Server header`. It now
+  calls `GET /api/v1/agentic/governed-agents/` and returns `GovernedAgent[]` (was
+  `unknown`): `{ id, slug, name }` for each active agent, ordered by name then slug. This
+  is not the internal fleet shape with Edge health, but no caller could depend on that
+  shape, because the call never succeeded (TRUS-1933).
 - Edge-only clients (no API key) now reach Edge; before, every call failed before
   sending (TRUS-1856).
 - A malformed `verdict` / `decision` (for example `["allow"]`) is never read as an

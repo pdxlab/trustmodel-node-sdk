@@ -25,6 +25,7 @@ export type {
   TraceStep,
   Credits,
   Decision,
+  GovernedAgent,
 } from "./types.js";
 
 // Telemetry (OTel) is a subpath export (`@trustmodel/sdk/telemetry`) so the OTel peer

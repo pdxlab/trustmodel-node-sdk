@@ -59,7 +59,7 @@ const agentRun = await tm.agentic.evaluate({
 
 // Governance — gate a tool call. Allow-list the verdict: anything other than
 // "allow" (including "") means do not run the tool.
-// Aurora decisions also need your organization id: `organizationId` or
+// Aurora decisions and `agp.fleet()` also need your organization id: `organizationId` or
 // TRUSTMODEL_ORGANIZATION_ID, or the call fails with `organization_required`.
 // `args` are stored verbatim with the decision for audit, so send only what the policy
 // needs: never credentials, PHI or other personal data it doesn't match on.
@@ -74,6 +74,10 @@ if (decision.verdict !== "allow") {
 // Enforce on `verdict` only. For reporting, `policy_action` is "audit" for an audited
 // permit, and `enforcement_mode: "monitor"` means the org is onboarding in monitor
 // mode: the call was allowed, and `would_be_decision` is what the policy would enforce.
+
+// The organization's active governed agents: [{ id, slug, name }], ordered by name.
+// `slug` is what decide({ agentId }) and trustScore(slug) take.
+const agents = await tm.agp.fleet();
 ```
 
 ## Telemetry (OTel) — SKU2
