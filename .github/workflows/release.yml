@@ -7,8 +7,11 @@ name: Release
 # - Tag ruleset `release-tags`: only repository admins can create, move or delete v* tags.
 # - Environment `npm`: deployments only from v* tags, so a workflow edited on a branch
 #   can't get the OIDC token npm accepts.
+# - The approve job: someone in its `approvers` list other than the tagger must approve
+#   the release on the issue it opens, or nothing is published. (Environment required
+#   reviewers would do this natively, but need GitHub Enterprise for a private repo.)
 # - The verify job: the tag must be on main (which needs a code-owner review) and match
-#   package.json, and typecheck, build and tests must pass.
+#   package.json, and typecheck, build, import and tests must pass on every supported Node.
 # - npm Trusted Publisher: pdxlab/trustmodel-node-sdk, release.yml, environment npm.
 
 on:
@@ -25,13 +28,17 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # 22.12.0 is the `engines` floor in package.json; keep in step with ci.yml.
+        node-version: ["22.12.0", "24"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: "24"
+          node-version: ${{ matrix.node-version }}
       - name: Tag matches package.json and is on main
         run: |
           version="v$(node -p "require('./package.json').version")"
@@ -47,17 +54,59 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
+      - name: Import the built package
+        # Same check as ci.yml: vitest loads JSON itself, so the tests pass even when
+        # dist/ crashes on load. Only this catches it.
+        run: node -e 'Promise.all([import("./dist/index.js"), import("./dist/telemetry/autoInit.js")])'
       - run: npm test
+      # The tarball is built and tested here, then published as-is by the publish job,
+      # so the job that holds the OIDC token never installs or runs dependency code.
+      # Packed into its own directory: older tarballs are committed at the repo root.
+      - name: Pack
+        if: matrix.node-version == '24'
+        run: npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.node-version == '24'
+        with:
+          name: package
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  # A second person approves every publish (segregation of duties). This job has no
+  # OIDC token: it can open and read an issue, nothing else.
+  approve:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 360 # GitHub's job limit; after that, re-run this job for a new issue
+    permissions:
+      issues: write
+    steps:
+      - uses: trstringer/manual-approval@fa642940caf8412403569b28b2db4a1df08a83a3 # v1.13.1
+        with:
+          secret: ${{ github.token }}
+          # Changing this list needs a reviewed PR to main, like the rest of this file.
+          approvers: ankitpred9803,swatinsk,karlmehta
+          minimum-approvals: 1
+          # GITHUB_ACTOR is whoever pushed the tag, and stays so on re-runs.
+          exclude-workflow-initiator-as-approver: true
+          fail-on-denial: true
+          issue-title: "Publish @trustmodel/sdk ${{ github.ref_name }} to npm"
+          issue-body: |
+            `${{ github.actor }}` pushed `${{ github.ref_name }}` (commit ${{ github.sha }}) and verify passed:
+            ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            Comment `approve` to publish to npm, or `deny` to stop the release. The tagger can't approve.
 
   publish:
-    needs: verify
+    needs: approve
     runs-on: ubuntu-latest
     environment: npm
     permissions:
       contents: read
       id-token: write # OIDC token for npm Trusted Publishing
+    # No checkout, no npm ci, no build: only npm itself runs while the token is available.
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
@@ -71,25 +120,63 @@ jobs:
               console.error(`::error::npm ${process.argv[1]} is older than 11.5.1`);
               process.exit(1);
             }' "$(npm --version)"
-      # This job holds the OIDC token, so no dependency or lifecycle scripts run here:
-      # dist/ is built by `tsc` directly, and the publish skips `prepublishOnly`.
-      # Building first also means npm finds bin/dist/cli.js when it reads package.json.
-      - run: npm ci --ignore-scripts
-      - run: npm run build
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package
+          path: package
+      - name: Tarball matches the tag
+        id: tarball
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          tarball="package/trustmodel-sdk-$version.tgz"
+          if [ ! -f "$tarball" ]; then
+            echo "::error::Expected $tarball, found: $(ls package)"
+            exit 1
+          fi
+          packed="$(tar -xOzf "$tarball" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); `${p.name}@${p.version}`')"
+          if [ "$packed" != "@trustmodel/sdk@$version" ]; then
+            echo "::error::$tarball contains $packed, expected @trustmodel/sdk@$version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          echo "shasum=$(sha1sum "$tarball" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # A re-run after a publish that succeeded (e.g. the registry check below timed out)
+      # skips the publish if npm already has these exact bytes, so the release can finish.
+      - name: Already on npm?
+        id: existing
+        env:
+          VERSION: ${{ steps.tarball.outputs.version }}
+          SHASUM: ${{ steps.tarball.outputs.shasum }}
+        run: |
+          existing="$(npm view "@trustmodel/sdk@$VERSION" dist.shasum 2>/dev/null || true)"
+          if [ -z "$existing" ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          elif [ "$existing" = "$SHASUM" ]; then
+            echo "::notice::@trustmodel/sdk@$VERSION is already on npm with the same shasum; skipping publish"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::@trustmodel/sdk@$VERSION is already on npm with shasum $existing, not $SHASUM"
+            exit 1
+          fi
       # No --provenance: npm can't generate it from a private repo, and forcing
       # it fails the publish. If the repo goes public, npm adds it automatically.
-      - run: npm publish --access public --ignore-scripts
+      - name: Publish
+        if: steps.existing.outputs.published == 'false'
+        run: npm publish "${{ steps.tarball.outputs.tarball }}" --access public --ignore-scripts
       - name: Published version is on the registry
+        env:
+          VERSION: ${{ steps.tarball.outputs.version }}
+          SHASUM: ${{ steps.tarball.outputs.shasum }}
         run: |
-          version="$(node -p "require('./package.json').version")"
           for i in 1 2 3 4 5 6; do
-            if [ "$(npm view "@trustmodel/sdk@$version" version 2>/dev/null)" = "$version" ]; then
-              echo "@trustmodel/sdk@$version is live"
+            if [ "$(npm view "@trustmodel/sdk@$VERSION" dist.shasum 2>/dev/null)" = "$SHASUM" ]; then
+              echo "@trustmodel/sdk@$VERSION is live"
               exit 0
             fi
             sleep 10
           done
-          echo "::error::@trustmodel/sdk@$version not visible on npm after publishing"
+          echo "::error::@trustmodel/sdk@$VERSION not visible on npm after publishing; re-run this job once it is"
           exit 1
 
   github-release:
