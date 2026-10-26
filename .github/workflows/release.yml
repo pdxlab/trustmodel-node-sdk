@@ -1,9 +1,21 @@
 name: Release
 
-# Stages @trustmodel/sdk on npm when a vX.Y.Z tag is pushed.
-# No npm token: npm trusts this workflow + the `npm` environment (Trusted Publishing,
-# OIDC). The version only goes live once a maintainer approves the staged package
-# with 2FA (npmjs.com → Staged Packages, or `npm stage approve <stage-id>`).
+# Publishes @trustmodel/sdk to npm when a vX.Y.Z tag is pushed. No npm login and no
+# npm token: npm trusts this workflow + the `npm` environment (Trusted Publishing, OIDC).
+#
+# Who can release is decided on GitHub, so these must all stay in place:
+# - Tag ruleset `release-tags`: only repository admins can create, move or delete v* tags.
+# - Environment `npm`: deployments only from v* tags, so a workflow edited on a branch
+#   can't get the OIDC token npm accepts.
+# - The approve job: someone in its APPROVERS list other than the tagger must approve
+#   the release on the issue it opens, or nothing is published. It is plain `run:` steps
+#   (no third-party code) and counts only unedited comments. (Environment required
+#   reviewers would do this natively, but need GitHub Enterprise for a private repo.)
+# - The checksum job: publish checks the tarball's sha256 against the one recorded
+#   before approval, so nothing that runs after verify can change what is published.
+# - The verify job: the tag must be on main (which needs a code-owner review) and match
+#   package.json, and typecheck, build, import and tests must pass on every supported Node.
+# - npm Trusted Publisher: pdxlab/trustmodel-node-sdk, release.yml, environment npm.
 
 on:
   push:
@@ -19,13 +31,17 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # 22.12.0 is the `engines` floor in package.json; keep in step with ci.yml.
+        node-version: ["22.12.0", "24"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: "24"
+          node-version: ${{ matrix.node-version }}
       - name: Tag matches package.json and is on main
         run: |
           version="v$(node -p "require('./package.json').version")"
@@ -41,36 +57,193 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
+      - name: Import the built package
+        # Same check as ci.yml: vitest loads JSON itself, so the tests pass even when
+        # dist/ crashes on load. Only this catches it.
+        run: node -e 'Promise.all([import("./dist/index.js"), import("./dist/telemetry/autoInit.js")])'
       - run: npm test
+      # The tarball is built and tested here, then published as-is by the publish job,
+      # so the job that holds the OIDC token never installs or runs dependency code.
+      # Packed into its own directory: older tarballs are committed at the repo root.
+      - name: Pack
+        if: matrix.node-version == '24'
+        run: npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: matrix.node-version == '24'
+        with:
+          name: package
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  # Records the tarball's sha256 before anyone approves it. A job output is set by this
+  # job's own runner, so no later job can change it; publish refuses any other bytes.
+  checksum:
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.sum.outputs.sha256 }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package
+          path: package
+      - id: sum
+        run: echo "sha256=$(sha256sum package/trustmodel-sdk-"${GITHUB_REF_NAME#v}".tgz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  # A second person approves every publish (segregation of duties). Plain `run:` steps
+  # only: no third-party code, and a run step doesn't get the artifact token, so this
+  # job can't touch the tarball. No OIDC token: it can open and read an issue, nothing else.
+  approve:
+    needs: checksum
+    runs-on: ubuntu-latest
+    timeout-minutes: 360 # GitHub's job limit; after that, re-run this job for a new issue
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # Changing this list needs a reviewed PR to main, like the rest of this file.
+      APPROVERS: ankitpred9803,swatinsk,karlmehta
+      TAGGER: ${{ github.actor }} # whoever pushed the tag; unchanged on re-runs
+      RERUN_BY: ${{ github.triggering_actor }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      SHA256: ${{ needs.checksum.outputs.sha256 }}
+    steps:
+      - name: Wait for a second person to approve
+        run: |
+          # The approvers, minus whoever pushed the tag or re-ran the workflow.
+          allowed="$(jq -cn --arg a "$APPROVERS" --arg t "$TAGGER" --arg r "$RERUN_BY" \
+            '[$a | split(",")[] | ascii_downcase] - [$t, $r | ascii_downcase]')"
+          if [ "$allowed" = "[]" ]; then
+            echo "::error::No approver left after excluding $TAGGER and $RERUN_BY"
+            exit 1
+          fi
+          mentions="$(jq -r 'map("@" + .) | join(" ")' <<<"$allowed")"
+          body="$(printf '%s\n\n%s\n\n%s\n\n%s' \
+            "\`$TAGGER\` pushed \`$GITHUB_REF_NAME\` (commit $GITHUB_SHA) and verify passed: $RUN_URL" \
+            "Tarball sha256: \`$SHA256\`" \
+            "$mentions: comment exactly \`approve\` to publish to npm, or \`deny\` to stop the release." \
+            "Only a new, unedited comment from an approver other than the tagger counts. Edited comments are ignored.")"
+          issue="$(gh api "repos/$GITHUB_REPOSITORY/issues" \
+            -f title="Publish @trustmodel/sdk $GITHUB_REF_NAME to npm" -f body="$body" --jq .number)"
+          echo "Waiting for approval on $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/issues/$issue"
+
+          while true; do
+            # "<verdict> <login>" for each unedited comment from an allowed approver whose
+            # whole body is `approve` or `deny`. Anyone with write access can edit another
+            # person's comment, so an edited comment never counts.
+            verdicts="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$issue/comments" |
+              jq -rs --argjson allowed "$allowed" '
+                add // [] | .[]
+                | select(.created_at == .updated_at)
+                | select(.user.login | ascii_downcase | IN($allowed[]))
+                | (.body | ascii_downcase | gsub("^\\s+|\\s+$"; "")) as $b
+                | select($b == "approve" or $b == "deny")
+                | "\($b) \(.user.login)"')" || { echo "::warning::Could not read comments; retrying"; sleep 15; continue; }
+
+            denier="$(grep -m1 '^deny ' <<<"$verdicts" | cut -d' ' -f2 || true)"
+            if [ -n "$denier" ]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$issue" -f state=closed -f state_reason=not_planned >/dev/null
+              echo "::error::Release denied by $denier"
+              exit 1
+            fi
+            approver="$(grep -m1 '^approve ' <<<"$verdicts" | cut -d' ' -f2 || true)"
+            if [ -n "$approver" ]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$issue" -f state=closed -f state_reason=completed >/dev/null
+              echo "Release approved by $approver"
+              exit 0
+            fi
+            sleep 15
+          done
 
   publish:
-    needs: verify
+    needs: [checksum, approve]
     runs-on: ubuntu-latest
     environment: npm
     permissions:
       contents: read
       id-token: write # OIDC token for npm Trusted Publishing
+    # No checkout, no npm ci, no build: only npm itself runs while the token is available.
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           registry-url: https://registry.npmjs.org
-      - name: npm supports staged publishing
-        # `npm stage` needs npm >= 11.15.0.
+      - name: npm supports Trusted Publishing
+        # OIDC publishing needs npm >= 11.5.1.
         run: |
           node -e '
-            const [maj, min] = process.argv[1].split(".").map(Number);
-            if (maj < 11 || (maj === 11 && min < 15)) {
-              console.error(`::error::npm ${process.argv[1]} is older than 11.15.0`);
+            const [maj, min, patch] = process.argv[1].split(".").map(Number);
+            if (maj < 11 || (maj === 11 && (min < 5 || (min === 5 && patch < 1)))) {
+              console.error(`::error::npm ${process.argv[1]} is older than 11.5.1`);
               process.exit(1);
             }' "$(npm --version)"
-      # This job holds the OIDC token, so no dependency install scripts run here.
-      # `prepublishOnly` still builds dist/ during the stage publish.
-      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package
+          path: package
+      # First, before anything reads the tarball: it must be the exact bytes recorded
+      # before approval. An empty EXPECTED fails sha256sum -c, so a missing output stops here.
+      - name: Tarball is the one verify built
+        env:
+          EXPECTED: ${{ needs.checksum.outputs.sha256 }}
+        run: echo "$EXPECTED  package/trustmodel-sdk-${GITHUB_REF_NAME#v}.tgz" | sha256sum -c -
+      - name: Tarball matches the tag
+        id: tarball
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          tarball="package/trustmodel-sdk-$version.tgz"
+          if [ ! -f "$tarball" ]; then
+            echo "::error::Expected $tarball, found: $(ls package)"
+            exit 1
+          fi
+          packed="$(tar -xOzf "$tarball" package/package.json | node -p 'const p = JSON.parse(require("fs").readFileSync(0)); `${p.name}@${p.version}`')"
+          if [ "$packed" != "@trustmodel/sdk@$version" ]; then
+            echo "::error::$tarball contains $packed, expected @trustmodel/sdk@$version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          echo "shasum=$(sha1sum "$tarball" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # A re-run after a publish that succeeded (e.g. the registry check below timed out)
+      # skips the publish if npm already has these exact bytes, so the release can finish.
+      - name: Already on npm?
+        id: existing
+        env:
+          VERSION: ${{ steps.tarball.outputs.version }}
+          SHASUM: ${{ steps.tarball.outputs.shasum }}
+        run: |
+          existing="$(npm view "@trustmodel/sdk@$VERSION" dist.shasum 2>/dev/null || true)"
+          if [ -z "$existing" ]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          elif [ "$existing" = "$SHASUM" ]; then
+            echo "::notice::@trustmodel/sdk@$VERSION is already on npm with the same shasum; skipping publish"
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::@trustmodel/sdk@$VERSION is already on npm with shasum $existing, not $SHASUM"
+            exit 1
+          fi
       # No --provenance: npm can't generate it from a private repo, and forcing
       # it fails the publish. If the repo goes public, npm adds it automatically.
-      - run: npm stage publish --access public
+      - name: Publish
+        if: steps.existing.outputs.published == 'false'
+        env:
+          TARBALL: ${{ steps.tarball.outputs.tarball }}
+        run: npm publish "$TARBALL" --access public --ignore-scripts
+      - name: Published version is on the registry
+        env:
+          VERSION: ${{ steps.tarball.outputs.version }}
+          SHASUM: ${{ steps.tarball.outputs.shasum }}
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if [ "$(npm view "@trustmodel/sdk@$VERSION" dist.shasum 2>/dev/null)" = "$SHASUM" ]; then
+              echo "@trustmodel/sdk@$VERSION is live"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::@trustmodel/sdk@$VERSION not visible on npm after publishing; re-run this job once it is"
+          exit 1
 
   github-release:
     needs: publish
@@ -78,9 +251,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      # A draft: the version isn't live until it's approved on npm. Publish the
-      # draft after approving; delete it if the staged version is rejected.
-      - name: Create draft GitHub Release
+      # Runs only after the npm publish succeeded, so the release matches what's live.
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag --draft
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
