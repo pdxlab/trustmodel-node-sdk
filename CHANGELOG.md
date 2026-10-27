@@ -5,6 +5,20 @@ before 1.0, a minor bump marks a behaviour change.
 
 ## [Unreleased]
 
+### Changed — check these before upgrading
+- `agp.boundPolicy(slug)` and `agp.trustScore(slug, days)` throw `validation_error`
+  before any request when `slug` is not a non-empty string of ASCII letters, digits,
+  `-` and `_` (what the server routes accept, and what the Python SDK's
+  `bound_policy()` already checks). `encodeURIComponent` left `.` and `..`, which
+  `fetch` resolves: `boundPolicy("..")` requested `/api/v1/guardrails/policy/`, another
+  endpoint, with the caller's key. A slug with a space or `/` used to reach the server
+  and get a 404; it now throws instead. The message never repeats the value
+  (TRUS-2342).
+- `agp.trustScore(slug, days)` throws `validation_error` unless `days` is an integer
+  from 1 to 90, the range the server accepts. The query string is built with
+  `URLSearchParams`, so a JavaScript caller's `"30&x=1"` can no longer add a parameter
+  (TRUS-2342).
+
 ## [0.4.0] - 2026-10-23
 
 Behaviour changes below; before 1.0 a minor bump marks them.
