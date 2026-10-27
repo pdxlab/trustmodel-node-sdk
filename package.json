@@ -1,6 +1,6 @@
 {
   "name": "@trustmodel/sdk",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Official TypeScript/Node SDK for TrustModel — AI trust evaluation, OTel telemetry, and agent governance (AGP).",
   "type": "module",
   "main": "./dist/index.js",

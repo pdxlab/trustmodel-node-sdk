@@ -5,6 +5,10 @@ before 1.0, a minor bump marks a behaviour change.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-10-27
+
+Behaviour changes below; before 1.0 a minor bump marks them.
+
 ### Changed — check these before upgrading
 - `agp.boundPolicy(slug)` and `agp.trustScore(slug, days)` throw `validation_error`
   before any request when `slug` is not a non-empty string of ASCII letters, digits,
