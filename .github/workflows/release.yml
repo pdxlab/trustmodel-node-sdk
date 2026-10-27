@@ -232,7 +232,9 @@ jobs:
         if: steps.existing.outputs.published == 'false'
         env:
           TARBALL: ${{ steps.tarball.outputs.tarball }}
-        run: npm publish "$TARBALL" --access public --ignore-scripts
+        # "./" so npm reads a local file: a bare "package/<name>.tgz" is taken as
+        # GitHub shorthand (user/repo) and npm tries to git-clone it.
+        run: npm publish "./$TARBALL" --access public --ignore-scripts
       - name: Published version is on the registry
         env:
           VERSION: ${{ steps.tarball.outputs.version }}
