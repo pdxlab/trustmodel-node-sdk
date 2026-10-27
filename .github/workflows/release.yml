@@ -65,9 +65,12 @@ jobs:
       # The tarball is built and tested here, then published as-is by the publish job,
       # so the job that holds the OIDC token never installs or runs dependency code.
       # Packed into its own directory: older tarballs are committed at the repo root.
+      # npm pack doesn't create --pack-destination, so make it first.
       - name: Pack
         if: matrix.node-version == '24'
-        run: npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
+        run: |
+          mkdir -p "$RUNNER_TEMP/package"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/package"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: matrix.node-version == '24'
         with:
