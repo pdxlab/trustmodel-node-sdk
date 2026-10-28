@@ -7,12 +7,8 @@ name: Release
 # - Tag ruleset `release-tags`: only repository admins can create, move or delete v* tags.
 # - Environment `npm`: deployments only from v* tags, so a workflow edited on a branch
 #   can't get the OIDC token npm accepts.
-# - The approve job: someone in its APPROVERS list other than the tagger must approve
-#   the release on the issue it opens, or nothing is published. It is plain `run:` steps
-#   (no third-party code) and counts only unedited comments. (Environment required
-#   reviewers would do this natively, but need GitHub Enterprise for a private repo.)
 # - The checksum job: publish checks the tarball's sha256 against the one recorded
-#   before approval, so nothing that runs after verify can change what is published.
+#   right after verify, so nothing that runs later can change what is published.
 # - The verify job: the tag must be on main (which needs a code-owner review) and match
 #   package.json, and typecheck, build, import and tests must pass on every supported Node.
 # - npm Trusted Publisher: pdxlab/trustmodel-node-sdk, release.yml, environment npm.
@@ -79,7 +75,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Records the tarball's sha256 before anyone approves it. A job output is set by this
+  # Records the tarball's sha256 right after verify. A job output is set by this
   # job's own runner, so no later job can change it; publish refuses any other bytes.
   checksum:
     needs: verify
@@ -94,73 +90,8 @@ jobs:
       - id: sum
         run: echo "sha256=$(sha256sum package/trustmodel-sdk-"${GITHUB_REF_NAME#v}".tgz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
-  # A second person approves every publish (segregation of duties). Plain `run:` steps
-  # only: no third-party code, and a run step doesn't get the artifact token, so this
-  # job can't touch the tarball. No OIDC token: it can open and read an issue, nothing else.
-  approve:
-    needs: checksum
-    runs-on: ubuntu-latest
-    timeout-minutes: 360 # GitHub's job limit; after that, re-run this job for a new issue
-    permissions:
-      issues: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      # Changing this list needs a reviewed PR to main, like the rest of this file.
-      APPROVERS: ankitpred9803,swatinsk,karlmehta
-      TAGGER: ${{ github.actor }} # whoever pushed the tag; unchanged on re-runs
-      RERUN_BY: ${{ github.triggering_actor }}
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      SHA256: ${{ needs.checksum.outputs.sha256 }}
-    steps:
-      - name: Wait for a second person to approve
-        run: |
-          # The approvers, minus whoever pushed the tag or re-ran the workflow.
-          allowed="$(jq -cn --arg a "$APPROVERS" --arg t "$TAGGER" --arg r "$RERUN_BY" \
-            '[$a | split(",")[] | ascii_downcase] - [$t, $r | ascii_downcase]')"
-          if [ "$allowed" = "[]" ]; then
-            echo "::error::No approver left after excluding $TAGGER and $RERUN_BY"
-            exit 1
-          fi
-          mentions="$(jq -r 'map("@" + .) | join(" ")' <<<"$allowed")"
-          body="$(printf '%s\n\n%s\n\n%s\n\n%s' \
-            "\`$TAGGER\` pushed \`$GITHUB_REF_NAME\` (commit $GITHUB_SHA) and verify passed: $RUN_URL" \
-            "Tarball sha256: \`$SHA256\`" \
-            "$mentions: comment exactly \`approve\` to publish to npm, or \`deny\` to stop the release." \
-            "Only a new, unedited comment from an approver other than the tagger counts. Edited comments are ignored.")"
-          issue="$(gh api "repos/$GITHUB_REPOSITORY/issues" \
-            -f title="Publish @trustmodel/sdk $GITHUB_REF_NAME to npm" -f body="$body" --jq .number)"
-          echo "Waiting for approval on $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/issues/$issue"
-
-          while true; do
-            # "<verdict> <login>" for each unedited comment from an allowed approver whose
-            # whole body is `approve` or `deny`. Anyone with write access can edit another
-            # person's comment, so an edited comment never counts.
-            verdicts="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$issue/comments" |
-              jq -rs --argjson allowed "$allowed" '
-                add // [] | .[]
-                | select(.created_at == .updated_at)
-                | select(.user.login | ascii_downcase | IN($allowed[]))
-                | (.body | ascii_downcase | gsub("^\\s+|\\s+$"; "")) as $b
-                | select($b == "approve" or $b == "deny")
-                | "\($b) \(.user.login)"')" || { echo "::warning::Could not read comments; retrying"; sleep 15; continue; }
-
-            denier="$(grep -m1 '^deny ' <<<"$verdicts" | cut -d' ' -f2 || true)"
-            if [ -n "$denier" ]; then
-              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$issue" -f state=closed -f state_reason=not_planned >/dev/null
-              echo "::error::Release denied by $denier"
-              exit 1
-            fi
-            approver="$(grep -m1 '^approve ' <<<"$verdicts" | cut -d' ' -f2 || true)"
-            if [ -n "$approver" ]; then
-              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$issue" -f state=closed -f state_reason=completed >/dev/null
-              echo "Release approved by $approver"
-              exit 0
-            fi
-            sleep 15
-          done
-
   publish:
-    needs: [checksum, approve]
+    needs: checksum
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -186,7 +117,7 @@ jobs:
           name: package
           path: package
       # First, before anything reads the tarball: it must be the exact bytes recorded
-      # before approval. An empty EXPECTED fails sha256sum -c, so a missing output stops here.
+      # by the checksum job. An empty EXPECTED fails sha256sum -c, so a missing output stops here.
       - name: Tarball is the one verify built
         env:
           EXPECTED: ${{ needs.checksum.outputs.sha256 }}
@@ -232,7 +163,9 @@ jobs:
         if: steps.existing.outputs.published == 'false'
         env:
           TARBALL: ${{ steps.tarball.outputs.tarball }}
-        run: npm publish "$TARBALL" --access public --ignore-scripts
+        # "./" so npm reads a local file: a bare "package/<name>.tgz" is taken as
+        # GitHub shorthand (user/repo) and npm tries to git-clone it.
+        run: npm publish "./$TARBALL" --access public --ignore-scripts
       - name: Published version is on the registry
         env:
           VERSION: ${{ steps.tarball.outputs.version }}
