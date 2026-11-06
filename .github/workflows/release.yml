@@ -165,20 +165,43 @@ jobs:
           TARBALL: ${{ steps.tarball.outputs.tarball }}
         # "./" so npm reads a local file: a bare "package/<name>.tgz" is taken as
         # GitHub shorthand (user/repo) and npm tries to git-clone it.
-        run: npm publish "./$TARBALL" --access public --ignore-scripts
+        #
+        # npm can refuse with "cannot publish over" when "Already on npm?" saw nothing
+        # only because a publish seconds earlier wasn't readable yet (v0.5.0: a re-run
+        # 30s after a successful publish). That refusal alone proves nothing about the
+        # bytes, so it passes here and the next step decides: green only if the
+        # registry's shasum is ours.
+        run: |
+          if npm publish "./$TARBALL" --access public --ignore-scripts > publish.log 2>&1; then
+            cat publish.log
+            exit 0
+          fi
+          cat publish.log
+          if grep -q "cannot publish over the previously published versions" publish.log; then
+            echo "::warning::npm already has this version; the next step checks it is this tarball"
+            exit 0
+          fi
+          exit 1
+      # npm says a new version "may take a few minutes to become available", so wait
+      # up to 5 minutes. A different shasum fails at once: waiting won't change it.
       - name: Published version is on the registry
         env:
           VERSION: ${{ steps.tarball.outputs.version }}
           SHASUM: ${{ steps.tarball.outputs.shasum }}
         run: |
-          for i in 1 2 3 4 5 6; do
-            if [ "$(npm view "@trustmodel/sdk@$VERSION" dist.shasum 2>/dev/null)" = "$SHASUM" ]; then
+          for i in $(seq 1 30); do
+            live="$(npm view "@trustmodel/sdk@$VERSION" dist.shasum 2>/dev/null || true)"
+            if [ "$live" = "$SHASUM" ]; then
               echo "@trustmodel/sdk@$VERSION is live"
               exit 0
             fi
+            if [ -n "$live" ]; then
+              echo "::error::@trustmodel/sdk@$VERSION is on npm with shasum $live, not $SHASUM"
+              exit 1
+            fi
             sleep 10
           done
-          echo "::error::@trustmodel/sdk@$VERSION not visible on npm after publishing; re-run this job once it is"
+          echo "::error::@trustmodel/sdk@$VERSION not visible on npm after 5 minutes; re-run this job once it is"
           exit 1
 
   github-release:
