@@ -16,10 +16,12 @@ export interface RequestOptions {
   requireApiKey?: boolean;
   /** Per-request timeout override in ms. Default: the client's `timeoutMs`. */
   timeoutMs?: number;
-  /** When false, the API key is never sent, even when one is configured. Default: true.
-   *  TRUS-2550: the Edge sidecar accepts only its own JWT, so the Aurora credential
-   *  must not reach whatever `edgeUrl` points at. */
-  sendApiKey?: boolean;
+  /** When false, Aurora's own headers are not sent: neither `Authorization: Bearer
+   *  <apiKey>` nor `X-Organization-ID`, even when configured. Default: true.
+   *  TRUS-2550: the Edge sidecar authenticates with its own JWT and takes its tenant
+   *  from its own enrollment config, so the Aurora credential and tenant id must not
+   *  reach whatever `edgeUrl` points at (as the Python SDK's `EdgeTransport`). */
+  auroraHeaders?: boolean;
   /** When true, a 2xx body that is empty, can't be read in full, or isn't JSON throws
    *  `unparseable_response` instead of being returned as text. Default: false.
    *  TRUS-2550: a guardrail decision needs to tell "nothing was decided" apart from
@@ -30,15 +32,15 @@ export interface RequestOptions {
 export class HttpTransport {
   constructor(private readonly cfg: ResolvedConfig) {}
 
-  private authHeaders(requireApiKey: boolean, sendApiKey: boolean): Record<string, string> {
+  private authHeaders(requireApiKey: boolean, auroraHeaders: boolean): Record<string, string> {
     const h: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json",
       "User-Agent": this.cfg.userAgent,
     };
-    if (this.cfg.apiKey && sendApiKey) h["Authorization"] = `Bearer ${this.cfg.apiKey}`;
+    if (this.cfg.apiKey && auroraHeaders) h["Authorization"] = `Bearer ${this.cfg.apiKey}`;
     else if (!this.cfg.apiKey && requireApiKey) throw new MissingApiKeyError();
-    if (this.cfg.organizationId) h["X-Organization-ID"] = this.cfg.organizationId;
+    if (this.cfg.organizationId && auroraHeaders) h["X-Organization-ID"] = this.cfg.organizationId;
     return h;
   }
 
@@ -48,7 +50,7 @@ export class HttpTransport {
     const url = opts.absoluteUrl ?? `${this.cfg.baseUrl}${path}`;
     const requireApiKey = opts.requireApiKey ?? true;
     const headers = {
-      ...this.authHeaders(requireApiKey, opts.sendApiKey ?? true),
+      ...this.authHeaders(requireApiKey, opts.auroraHeaders ?? true),
       ...(opts.headers ?? {}),
     };
     const body = prepareRequest(url, headers, opts.body);

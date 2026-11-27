@@ -162,8 +162,8 @@ The **dependency-free** `autoInit()` above needs none of these — it's the edge
 | `failMode` | — | `closed`. `open` allows a call only when no transport could give a decision because of an outage: Edge down with no Aurora fallback, or Aurora down, answering 5xx or sending an unreadable body (with Edge not configured or down too). A service-name `edgeUrl` throws `edge_unreachable` while Edge restarts instead; see [Running with `failMode: "open"`](#running-with-failmode-open) |
 
 Auth is `Authorization: Bearer <apiKey>` plus `X-Organization-ID`, identical to the Python
-SDK's API-key mode. The API key goes to Aurora only and is never sent to Edge, which
-accepts only its own JWT. The Node SDK does not yet support OAuth client credentials, so the
+SDK's API-key mode. Both headers go to Aurora only and are never sent to Edge, which
+authenticates with its own JWT and takes its tenant from its own enrollment. The Node SDK does not yet support OAuth client credentials, so the
 `govern:enforce` credentials issued by Add to Governance → Direct HTTP can't be used here.
 
 ### `agp.decide()` errors (`TrustModelError.code`)

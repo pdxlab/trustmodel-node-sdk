@@ -287,15 +287,39 @@ describe("Edge and Aurora both configured", () => {
   });
 });
 
-describe("Edge requests never carry the Aurora API key", () => {
-  it("Edge receives no Authorization header; the Aurora fallback still does", async () => {
+describe("Edge requests never carry Aurora's API key or organization id", () => {
+  it("Edge receives neither Authorization nor X-Organization-ID; the Aurora fallback receives both", async () => {
     const edge = await stub(reply(500, "{}"));
     const aurora = await stub(reply(200, JSON.stringify({ decision: "deny" })));
     await agp({ edgeUrl: edge.url, baseUrl: aurora.url, organizationId: "synthetic-org" }).decide(call);
     expect(edge.seen).toHaveLength(1);
     expect(edge.seen[0].headers.authorization).toBeUndefined();
+    expect(edge.seen[0].headers["x-organization-id"]).toBeUndefined();
     expect(JSON.stringify(edge.seen[0].headers)).not.toContain(KEY);
+    expect(JSON.stringify(edge.seen[0].headers)).not.toContain("synthetic-org");
     expect(aurora.seen[0].headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(aurora.seen[0].headers["x-organization-id"]).toBe("synthetic-org");
+  });
+
+  it.each([
+    ["Aurora only", false],
+    ["Edge down, then Aurora", true],
+  ])("SECURITY: an organization id that isn't a valid header value, %s, failMode=open → request_error, never an allow", async (_label, withEdge) => {
+    const aurora = await stub(reply(200, JSON.stringify({ decision: "allow" })));
+    const edgeUrl = withEdge ? await closedPortUrl() : undefined;
+    const r = await outcome(
+      agp({ edgeUrl, baseUrl: aurora.url, organizationId: "org\nsynthetic-2", failMode: "open" }).decide(call),
+    );
+    expect(r.error).toMatchObject({ code: "request_error" });
+    expect(r.error.message).not.toContain("synthetic-2");
+    expect(aurora.seen).toHaveLength(0);
+  });
+
+  it("an Edge-only client with an organization id still doesn't send it to Edge", async () => {
+    const edge = await stub(reply(200, JSON.stringify({ verdict: "deny" })));
+    expect(await agp({ edgeUrl: edge.url, apiKey: undefined, organizationId: "synthetic-org" }).decide(call))
+      .toMatchObject({ verdict: "deny", source: "edge" });
+    expect(edge.seen[0].headers["x-organization-id"]).toBeUndefined();
   });
 
   it("an Edge allow is used as before without the key", async () => {

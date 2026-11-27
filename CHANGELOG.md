@@ -21,10 +21,12 @@ Behaviour changes below; before 1.0 a minor bump marks them.
   body used to return a decision with an empty `verdict`; a body cut off mid-read used
   to throw `network_error`. All of them block; the error now says what happened
   (TRUS-2550).
-- **The API key is no longer sent to Edge.** With both `apiKey` and `edgeUrl` set,
-  `decide()` sent `Authorization: Bearer <apiKey>` to whatever `edgeUrl` pointed at.
-  Edge accepts only its own JWT and answered the key with 401, so no decision changes;
-  the Aurora credential just stops reaching Edge (TRUS-2550).
+- **The API key and organization id are no longer sent to Edge.** With `apiKey` and
+  `edgeUrl` set, `decide()` sent `Authorization: Bearer <apiKey>` to whatever `edgeUrl`
+  pointed at, and with `organizationId` set it sent `X-Organization-ID` too. Edge
+  accepts only its own JWT (it answered the key with 401) and takes its tenant from its
+  own enrollment, so no decision changes; Aurora's credential and tenant id just stop
+  reaching Edge, as in the Python SDK (TRUS-2550).
 - **An Edge 2xx body cut off mid-read is `edge_refused`**, as in the Python SDK. Edge
   answered, so it is not an outage. For an Edge-only client with `failMode: "open"` a
   dropped socket during the body used to return the fail-open allow (TRUS-2550).

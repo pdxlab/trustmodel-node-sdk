@@ -411,7 +411,9 @@ describe("agp.decide() — a request that cannot be built never fails open", () 
   });
 
   it("SECURITY: a header value with a newline, Edge-only, failMode=open → request_error; value not echoed", async () => {
-    const err = await edgeOnlyOpen({ organizationId: "org\nsynthetic-1" }).decide(call).catch((e) => e);
+    // TRUS-2550: the organization id no longer goes to Edge, so the header that can't be
+    // built is the User-Agent, which every request carries.
+    const err = await edgeOnlyOpen({ userAgent: "agent\nsynthetic-1" }).decide(call).catch((e) => e);
     expect(err.code).toBe("request_error");
     expect(err.message).not.toContain("synthetic-1");
     expect(fetchMock).not.toHaveBeenCalled();

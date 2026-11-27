@@ -82,10 +82,11 @@ export class AgpEndpoint {
           absoluteUrl: `${this.cfg.edgeUrl}/v1/decide`,
           body: edgeBody(params),
           // Edge-only installs have no API key. TRUS-2550: when there is one, it is
-          // never sent to Edge, which accepts only its own JWT; the Aurora credential
-          // must not reach whatever edgeUrl points at.
+          // never sent to Edge, which accepts only its own JWT, and neither is the
+          // organization id, which Edge takes from its own enrollment. Aurora's
+          // credential and tenant id must not reach whatever edgeUrl points at.
           requireApiKey: false,
-          sendApiKey: false,
+          auroraHeaders: false,
           // A 2xx that can't be read in full is an answer, so it is a refusal, never
           // an outage (as the Python SDK).
           strictJson: true,
