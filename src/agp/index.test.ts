@@ -587,9 +587,16 @@ describe("agp.decide() — review nits", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("Aurora down (key, no Edge, failMode=open) throws network_error — Node does not fail open on Aurora (documented divergence from Python 3.9.0)", async () => {
+  it("SECURITY: Aurora failure with no cause code (key, no Edge, failMode=open) throws network_error — not an outage, so never fails open (TRUS-2550)", async () => {
     fetchMock.mockImplementation(async () => { throw new TypeError("fetch failed"); });
     await expect(agp({ failMode: "open", maxRetries: 0 }).decide(call)).rejects.toMatchObject({ code: "network_error" });
+  });
+
+  it("Aurora connection refused (key, no Edge, failMode=open) → fail-open allow from Aurora (TRUS-2550, as Python 3.10.0)", async () => {
+    fetchMock.mockImplementation(async () => { throw connRefused(); });
+    await expect(agp({ failMode: "open", maxRetries: 0 }).decide(call)).resolves.toMatchObject({
+      verdict: "allow", rule_id: "fail_open", stale: true, source: "aurora",
+    });
   });
 });
 

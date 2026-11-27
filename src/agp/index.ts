@@ -1,15 +1,17 @@
 /** AGP / governance — guardrail decisions + bound policy + fleet TrustScore.
  *
  * `decide()` routes to the Edge sidecar first (low-latency, in-VPC) and falls back to
- * Aurora. `failMode` applies only when Edge could not be reached AND there is no Aurora
- * fallback. An Edge that answered — HTTP error or malformed reply — refused; that never
- * becomes an allow, in either failMode (same rule as the MCP server's guardrails tool). */
+ * Aurora. `failMode: "open"` allows only when no transport could give a decision and
+ * every failure was an availability failure: an Edge outage, and an Aurora outage, 5xx
+ * or unreadable 2xx body (TRUS-2550, same rule as the Python SDK after TRUS-2159 and
+ * TRUS-2170, and the MCP server's guardrails tool). An Edge that answered — HTTP error
+ * or malformed reply — refused; that never becomes an allow, in either failMode. */
 
 import type { HttpTransport } from "../http.js";
 import type { ResolvedConfig } from "../config.js";
 import type { Decision, GovernedAgent } from "../types.js";
 import { TrustModelError } from "../errors.js";
-import { isNetworkOutage } from "../http.js";
+import { isAvailabilityFailure, isNetworkOutage } from "../http.js";
 
 /** Parity with the Python SDK's `_EDGE_TIMEOUT_SECONDS`. Edge is in-VPC; a slow Edge
  *  should hand over to Aurora quickly instead of holding the tool call for the
@@ -79,8 +81,14 @@ export class AgpEndpoint {
           method: "POST",
           absoluteUrl: `${this.cfg.edgeUrl}/v1/decide`,
           body: edgeBody(params),
-          // Edge-only installs have no API key; the key is sent when present.
+          // Edge-only installs have no API key. TRUS-2550: when there is one, it is
+          // never sent to Edge, which accepts only its own JWT; the Aurora credential
+          // must not reach whatever edgeUrl points at.
           requireApiKey: false,
+          sendApiKey: false,
+          // A 2xx that can't be read in full is an answer, so it is a refusal, never
+          // an outage (as the Python SDK).
+          strictJson: true,
           timeoutMs: Math.min(EDGE_TIMEOUT_MS, this.cfg.timeoutMs),
         });
         return decisionFromEdge(raw);
@@ -108,10 +116,32 @@ export class AgpEndpoint {
       }
       // Aurora's /guardrails/check has its own request and response contract; the
       // Edge body 400s there (`action_type` is required).
-      const raw = await this.http.request<Record<string, unknown>>(
-        "/api/v1/guardrails/check",
-        { method: "POST", body: auroraBody(params, params.agentId) },
-      );
+      let raw: unknown;
+      try {
+        raw = await this.http.request<unknown>("/api/v1/guardrails/check", {
+          method: "POST",
+          body: auroraBody(params, params.agentId),
+          strictJson: true,
+        });
+      } catch (err) {
+        // TRUS-2550: before this, every Aurora failure threw, so failMode "open" was a
+        // no-op for a client with an API key. It now applies when Aurora was
+        // unavailable (outage evidence, 5xx, unreadable 2xx body) AND Edge was not
+        // configured or was down too. An Edge that answered refused; an Edge failure
+        // without outage evidence (ENOTFOUND, TLS) is not an outage. Every other
+        // case throws Aurora's error, as before.
+        if (
+          this.cfg.failMode === "open" &&
+          isAvailabilityFailure(err) &&
+          (lastEdgeError === undefined || isNetworkOutage(lastEdgeError))
+        ) {
+          return failOpenDecision(
+            lastEdgeError === undefined ? "Aurora" : "Edge and Aurora",
+            "aurora",
+          );
+        }
+        throw err;
+      }
       return decisionFromAurora(raw);
     }
 
@@ -120,7 +150,12 @@ export class AgpEndpoint {
     // fail-open would silently disable the guardrail, so it always blocks.
     const noAnswer = lastEdgeError instanceof TrustModelError && lastEdgeError.code === "network_error";
     if (!noAnswer) {
-      const status = lastEdgeError instanceof TrustModelError ? lastEdgeError.status : undefined;
+      // A 2xx whose body was unusable keeps no status: the status was fine, the body
+      // was not (as the Python SDK). The raw status stays on `detail`.
+      const status =
+        lastEdgeError instanceof TrustModelError && lastEdgeError.code !== "unparseable_response"
+          ? lastEdgeError.status
+          : undefined;
       throw new TrustModelError(
         `Edge refused the decision${status ? ` (HTTP ${status})` : " (malformed reply)"} and ` +
           "no Aurora fallback is configured",
@@ -133,14 +168,7 @@ export class AgpEndpoint {
     // error) may never have left this process, so it is not allowed to become an allow:
     // the same allow-listing decide() applies to verdicts.
     if (this.cfg.failMode === "open" && isNetworkOutage(lastEdgeError)) {
-      return {
-        verdict: "allow",
-        policy_action: "allow",
-        rule_id: "fail_open",
-        reason: "Edge unreachable and failMode=open",
-        source: "edge",
-        stale: true,
-      };
+      return failOpenDecision("Edge", "edge");
     }
     throw new TrustModelError(
       this.cfg.failMode === "open"
@@ -179,6 +207,20 @@ export class AgpEndpoint {
     const query = new URLSearchParams({ days: String(days) });
     return this.http.request(`/api/v1/agentic/governed-agents/${segment}/trust-score/?${query}`);
   }
+}
+
+/** The labelled allow failMode "open" returns. `stale: true` and `rule_id: "fail_open"`
+ *  keep it distinguishable from a policy decision; `source` names the transport the SDK
+ *  got furthest with. Aurora never records it. */
+function failOpenDecision(unreachable: string, source: "edge" | "aurora"): Decision {
+  return {
+    verdict: "allow",
+    policy_action: "allow",
+    rule_id: "fail_open",
+    reason: `${unreachable} unreachable and failMode=open`,
+    source,
+    stale: true,
+  };
 }
 
 /** Edge `POST /v1/decide` body. */

@@ -16,19 +16,28 @@ export interface RequestOptions {
   requireApiKey?: boolean;
   /** Per-request timeout override in ms. Default: the client's `timeoutMs`. */
   timeoutMs?: number;
+  /** When false, the API key is never sent, even when one is configured. Default: true.
+   *  TRUS-2550: the Edge sidecar accepts only its own JWT, so the Aurora credential
+   *  must not reach whatever `edgeUrl` points at. */
+  sendApiKey?: boolean;
+  /** When true, a 2xx body that is empty, can't be read in full, or isn't JSON throws
+   *  `unparseable_response` instead of being returned as text. Default: false.
+   *  TRUS-2550: a guardrail decision needs to tell "nothing was decided" apart from
+   *  "the server answered with something that isn't a decision". */
+  strictJson?: boolean;
 }
 
 export class HttpTransport {
   constructor(private readonly cfg: ResolvedConfig) {}
 
-  private authHeaders(requireApiKey: boolean): Record<string, string> {
+  private authHeaders(requireApiKey: boolean, sendApiKey: boolean): Record<string, string> {
     const h: Record<string, string> = {
       "Content-Type": "application/json",
       Accept: "application/json",
       "User-Agent": this.cfg.userAgent,
     };
-    if (this.cfg.apiKey) h["Authorization"] = `Bearer ${this.cfg.apiKey}`;
-    else if (requireApiKey) throw new MissingApiKeyError();
+    if (this.cfg.apiKey && sendApiKey) h["Authorization"] = `Bearer ${this.cfg.apiKey}`;
+    else if (!this.cfg.apiKey && requireApiKey) throw new MissingApiKeyError();
     if (this.cfg.organizationId) h["X-Organization-ID"] = this.cfg.organizationId;
     return h;
   }
@@ -38,7 +47,10 @@ export class HttpTransport {
     const method = opts.method ?? "GET";
     const url = opts.absoluteUrl ?? `${this.cfg.baseUrl}${path}`;
     const requireApiKey = opts.requireApiKey ?? true;
-    const headers = { ...this.authHeaders(requireApiKey), ...(opts.headers ?? {}) };
+    const headers = {
+      ...this.authHeaders(requireApiKey, opts.sendApiKey ?? true),
+      ...(opts.headers ?? {}),
+    };
     const body = prepareRequest(url, headers, opts.body);
 
     const retryable = method === "GET";
@@ -57,7 +69,7 @@ export class HttpTransport {
           }
           throw await toError(res);
         }
-        return (await parseJson(res)) as T;
+        return (await (opts.strictJson ? parseStrictJson(res) : parseJson(res))) as T;
       } catch (err) {
         if (
           retryable &&
@@ -178,6 +190,22 @@ export function isNetworkOutage(err: unknown): boolean {
   return typeof code === "string" && OUTAGE_CAUSE_CODES.has(code);
 }
 
+/** TRUS-2550: Aurora could not give a decision, so failMode "open" may apply. Same rule
+ *  as the Python SDK's `TransportError.is_availability_failure` (TRUS-2159, TRUS-2170):
+ *  - no answer, with evidence of an outage (`isNetworkOutage`);
+ *  - a 5xx: the service accepted the request and broke;
+ *  - a 2xx body that is empty, could not be read in full, or is not JSON.
+ *  Everything else is an answer or a caller bug and must never become an allow: 3xx,
+ *  4xx (a bad request, a revoked key), 429, a request that could not be built, and a
+ *  failure with no outage evidence (ENOTFOUND, TLS, no code). Consulted on the Aurora
+ *  path only; an Edge that answered refused (see `AgpEndpoint.decide`). */
+export function isAvailabilityFailure(err: unknown): boolean {
+  if (!(err instanceof TrustModelError)) return false;
+  if (err.code === "network_error") return isNetworkOutage(err);
+  if (err.code === "unparseable_response") return true;
+  return typeof err.status === "number" && err.status >= 500 && err.status <= 599;
+}
+
 function safeToken(v: unknown): string | undefined {
   return typeof v === "string" && SAFE_TOKEN.test(v) ? v : undefined;
 }
@@ -190,6 +218,33 @@ async function parseJson(res: Response): Promise<unknown> {
   } catch {
     return text;
   }
+}
+
+/** A 2xx body that is empty, could not be read in full (a connection dropped, or the
+ *  timeout fired, mid-body), or is not JSON. The server answered, but nothing was
+ *  decided. The body is never repeated in the message or `detail`: it is server free
+ *  text. */
+async function parseStrictJson(res: Response): Promise<unknown> {
+  let text: string;
+  try {
+    text = await res.text();
+  } catch (err) {
+    throw unparseable(res.status, "body could not be read", err);
+  }
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw unparseable(res.status, "body is not JSON", err);
+  }
+}
+
+function unparseable(status: number, what: string, err: unknown): TrustModelError {
+  const e = err as { name?: unknown; cause?: { code?: unknown } } | null;
+  return new TrustModelError(`TrustModel API returned ${status}, but the ${what}`, {
+    code: "unparseable_response",
+    status,
+    detail: { name: safeToken(e?.name), code: safeToken(e?.cause?.code) },
+  });
 }
 
 async function toError(res: Response): Promise<TrustModelError> {
