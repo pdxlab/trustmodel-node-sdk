@@ -5,6 +5,32 @@ before 1.0, a minor bump marks a behaviour change.
 
 ## [Unreleased]
 
+Behaviour changes below; before 1.0 a minor bump marks them.
+
+### Changed — check these before upgrading
+- **`failMode: "open"` now applies to Aurora**, with the Python SDK's rule (TRUS-2159,
+  TRUS-2170). `decide()` returns `{ verdict: "allow", rule_id: "fail_open", stale: true,
+  source: "aurora" }` when Aurora had a network outage (the same cause codes as Edge, or
+  the SDK's own timeout), answered 5xx, or sent a 2xx body that was empty, cut off or not
+  JSON, and Edge was not configured or was down too. It used to throw. A 3xx, 4xx or 429,
+  `ENOTFOUND`, a TLS failure, a request that couldn't be built, and an Edge that answered
+  still throw, in either mode. With `failMode: "closed"` every Aurora failure still
+  throws, with the same error codes except the 2xx body cases below (TRUS-2550).
+- **An Aurora 2xx body that is empty, cut off or not JSON throws
+  `unparseable_response`** (with `status`) in `failMode: "closed"`. An empty or non-JSON
+  body used to return a decision with an empty `verdict`; a body cut off mid-read used
+  to throw `network_error`. All of them block; the error now says what happened
+  (TRUS-2550).
+- **The API key and organization id are no longer sent to Edge.** With `apiKey` and
+  `edgeUrl` set, `decide()` sent `Authorization: Bearer <apiKey>` to whatever `edgeUrl`
+  pointed at, and with `organizationId` set it sent `X-Organization-ID` too. Edge
+  accepts only its own JWT (it answered the key with 401) and takes its tenant from its
+  own enrollment, so no decision changes; Aurora's credential and tenant id just stop
+  reaching Edge, as in the Python SDK (TRUS-2550).
+- **An Edge 2xx body cut off mid-read is `edge_refused`**, as in the Python SDK. Edge
+  answered, so it is not an outage. For an Edge-only client with `failMode: "open"` a
+  dropped socket during the body used to return the fail-open allow (TRUS-2550).
+
 ## [0.5.0] - 2026-10-27
 
 Behaviour changes below; before 1.0 a minor bump marks them.
