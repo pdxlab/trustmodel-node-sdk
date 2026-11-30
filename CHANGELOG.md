@@ -5,6 +5,12 @@ before 1.0, a minor bump marks a behaviour change.
 
 ## [Unreleased]
 
+### Removed
+- **`zod` is no longer a dependency.** Nothing in the SDK imported it; it was listed
+  when the package was scaffolded. Installing `@trustmodel/sdk` no longer pulls in
+  zod 3, which has a high-severity advisory (GHSA-mrhx-c7xc-m3w5) fixed only in zod 4.
+  If your code imports zod, declare it in your own `package.json` (TRUS-2391).
+
 ## [0.6.0] - 2026-11-30
 
 Behaviour changes below; before 1.0 a minor bump marks them.
