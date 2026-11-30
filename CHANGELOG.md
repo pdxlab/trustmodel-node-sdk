@@ -5,7 +5,7 @@ before 1.0, a minor bump marks a behaviour change.
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-11-29
+## [0.6.0] - 2026-11-30
 
 Behaviour changes below; before 1.0 a minor bump marks them.
 
