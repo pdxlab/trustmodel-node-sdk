@@ -157,8 +157,9 @@ jobs:
             echo "::error::@trustmodel/sdk@$VERSION is already on npm with shasum $existing, not $SHASUM"
             exit 1
           fi
-      # No --provenance: npm can't generate it from a private repo, and forcing
-      # it fails the publish. If the repo goes public, npm adds it automatically.
+      # No --provenance flag: the repo is public (since 11 Dec 2026, TRUS-2753),
+      # and npm adds provenance automatically for trusted publishing from a
+      # public repo. Check the npm page of the next release for the badge.
       - name: Publish
         if: steps.existing.outputs.published == 'false'
         env:
