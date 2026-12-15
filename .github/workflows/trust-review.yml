@@ -1,0 +1,62 @@
+# TrustModel Review (TR) on trustmodel-node-sdk (TRUS-2785), the same setup as aurora-gateway.
+#
+# The Action sends only the changed file PATHS to POST /v1/pr-trust/review/ for
+# every same-repo PR; it uploads no source content, and the GitHub token stays in
+# the runner (used only to post the PR comment/status). When AI-related files
+# changed, the gateway's evaluator reads those files at the PR head and posts a
+# TrustScore. A PR with no AI files has nothing to score (reason no_ai_changes),
+# shown as a quiet "skipped" status with no comment.
+#
+# v1.4.x sends GitHub's OIDC proof that the run is in this repo (needs
+# `id-token: write` below), reads .trustmodel.yml from the PR's base commit so a
+# PR cannot loosen its own review (needs the `fetch-depth: 0` checkout below),
+# and adds a "Why this score" table to the PR comment.
+#
+# Enforce mode: a below-threshold score fails the `trustmodel/trust-review`
+# status, a review that could not run (out of credits, daily limit, key
+# rejected) is an error status, and an unavailable evaluator leaves it pending.
+# A PR with no AI files is still a success. The status only blocks a merge once
+# `trustmodel/trust-review` is a required check on the default branch. This file
+# is covered by CODEOWNERS, so a PR changing `mode` needs a code-owner review.
+#
+# Setup (repo settings, not in code):
+#   secrets.TRUSTMODEL_API_KEY  — org-bound TrustModel API key
+#   vars.TRUSTMODEL_BASE_URL    — optional; defaults to https://api.trustmodel.ai
+#   the trustmodel-review GitHub App installed on this repository
+name: Trust Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  statuses: write
+  id-token: write   # GitHub OIDC proof of this repo for TrustModel (TRUS-2689)
+
+concurrency:
+  group: trust-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  trust-review:
+    # Fork PRs get no secrets; skip rather than fail.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: pdxlab/trustmodel-review-action@7bd922c76f167ed820bc1bec9e96bd356b0b7dd3 # v1.4.2 (enforce; no-AI PRs are a quiet skip)
+        with:
+          api_key: ${{ secrets.TRUSTMODEL_API_KEY }}
+          base_url: ${{ vars.TRUSTMODEL_BASE_URL || 'https://api.trustmodel.ai' }}
+          # Default patterns only match prompt/agent files and would skip most
+          # PRs here; '**' records every changed path (paths only, max 3000).
+          detect: '**'
+          mode: enforce
