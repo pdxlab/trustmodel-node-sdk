@@ -57,8 +57,8 @@ const agentRun = await tm.agentic.evaluate({
   governedAgent: "my-agent",   // binds the score to the AGP agent
 });
 
-// Governance — gate a tool call. Allow-list the verdict: anything other than
-// "allow" (including "") means do not run the tool.
+// Governance — gate a tool call. Allow-list the verdict: anything other than "allow"
+// (including "") means do not run the tool, unless you handle "redact" as shown below.
 // Aurora decisions and `agp.fleet()` also need your organization id: `organizationId` or
 // TRUSTMODEL_ORGANIZATION_ID, or the call fails with `organization_required`.
 // `args` are stored verbatim with the decision for audit, so send only what the policy
@@ -74,6 +74,11 @@ if (decision.verdict !== "allow") {
 // Enforce on `verdict` only. For reporting, `policy_action` is "audit" for an audited
 // permit, and `enforcement_mode: "monitor"` means the org is onboarding in monitor
 // mode: the call was allowed, and `would_be_decision` is what the policy would enforce.
+
+// A "redact" verdict blocks above. To run the tool without the redacted fields instead,
+// handle it before that check: `appliedArgs` (exported by @trustmodel/sdk) returns a
+// deep copy of the arguments with every redacted path set to null.
+//   if (decision.verdict === "redact") return sendEmail(appliedArgs(decision, args));
 
 // The organization's active governed agents: [{ id, slug, name }], ordered by name.
 // `slug` is what decide({ agentId }) and trustScore(slug) take.

@@ -150,7 +150,9 @@ autoInit({ apiKey, agentId, domain, frameworks?, serviceName?, environment?, bas
   permit (TRUS-2158); an Edge `verdict: "audit"` is normalized to `verdict: "allow"`,
   `policy_action: "audit"`, as in the Python SDK. `verdict` is always a string (Aurora:
   `allow` | `deny` | `redact`; `""` when the reply has none) — callers allow-list on
-  `"allow"`. `failMode` ("closed" | "open") applies only when Edge failed **and** there
+  `"allow"`. `redactions` are paths relative to the tool arguments on both transports
+  (Edge's `args.` prefix is stripped), and `appliedArgs(decision, args)` returns a deep
+  copy with them set to `null` (TRUS-2298). `failMode` ("closed" | "open") applies only when Edge failed **and** there
   is no Aurora fallback, and then only on positive evidence of an outage
   (`isNetworkOutage` in `src/http.ts`: a refused, reset or timed-out connection, an
   unreachable host or network, `EAI_AGAIN`, or the transport's own timeout). A TLS

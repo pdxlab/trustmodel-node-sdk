@@ -18,6 +18,7 @@ export {
 export type { CreateEvaluationParams } from "./endpoints/evaluations.js";
 export type { EvaluateAgentParams } from "./endpoints/agentic.js";
 export type { DecideParams } from "./agp/index.js";
+export { appliedArgs } from "./agp/appliedArgs.js";
 export type {
   Evaluation,
   AgenticEvaluation,

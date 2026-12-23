@@ -272,6 +272,13 @@ function stringList(v: unknown): string[] {
   return Array.isArray(v) ? v.map(String) : [];
 }
 
+/** `args.ssn` → `ssn`. Edge names a redacted field from the root of its request;
+ *  `appliedArgs` walks paths relative to the tool arguments, so with the prefix left on
+ *  nothing would be redacted. Aurora strips it server-side (TRUS-2298). */
+function edgeRedactionPath(path: string): string {
+  return path.startsWith("args.") ? path.slice("args.".length) : path;
+}
+
 /** Thrown inside the Edge try block, so a malformed Edge reply falls back to Aurora
  *  like any other Edge failure instead of becoming an unusable decision.
  *
@@ -294,7 +301,7 @@ function decisionFromEdge(raw: unknown): Decision {
     policy_action: edgeVerdict,
     rule_id: stringOr(raw.rule_id, ""),
     reason: stringOr(raw.reason, ""),
-    redactions: stringList(raw.redactions),
+    redactions: stringList(raw.redactions).map(edgeRedactionPath),
     matched_framework_tags: stringList(raw.matched_framework_tags),
     policy_id: nonBlankOrNull(raw.policy_id),
     policy_version: nonBlankOrNull(raw.policy_version),

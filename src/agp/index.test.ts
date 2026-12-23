@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { inspect } from "node:util";
 import { AgpEndpoint } from "./index.js";
+import { appliedArgs } from "./appliedArgs.js";
 import { HttpTransport } from "../http.js";
 import { resolveConfig, type TrustModelClientOptions } from "../config.js";
 import { MissingApiKeyError, TrustModelError } from "../errors.js";
@@ -132,6 +133,14 @@ describe("agp.decide() — Edge and failMode", () => {
     expect(sentUrl()).toBe(`${EDGE}/v1/decide`);
     expect(sentBody()).toMatchObject({ tool: "email.send", args: { to: "synthetic@example.invalid" }, subject: "synthetic-user-1" });
     expect(d).toMatchObject({ verdict: "allow", rule_id: "r1", source: "edge" });
+  });
+
+  it("Edge: policy_name is omitted when not given, sent as given otherwise, \"default\" included (TRUS-2298)", async () => {
+    fetchMock.mockImplementation(async () => json(200, { verdict: "allow" }));
+    await agp({ edgeUrl: EDGE }).decide(call);
+    await agp({ edgeUrl: EDGE }).decide({ ...call, policyName: "default" });
+    expect(sentBody(0)).not.toHaveProperty("policy_name");
+    expect(sentBody(1).policy_name).toBe("default");
   });
 
   it("Edge-only client (no API key) still reaches Edge", async () => {
@@ -789,5 +798,36 @@ describe("agp slug and days never redirect the request (TRUS-2342)", () => {
     expect(inspect(slugErr)).not.toContain("synthetic-secret-path");
     const daysErr = await expectRejected(agp().trustScore("a", "30&x=1" as unknown as number), "agp.trustScore()");
     expect(daysErr.message).not.toContain("x=1");
+  });
+});
+
+describe("redact: decide() then appliedArgs() (TRUS-2298)", () => {
+  const SSN = "000-00-0000";
+  const edgeSays = async (redactions: unknown, args: Record<string, unknown>) => {
+    fetchMock.mockResolvedValueOnce(json(200, { verdict: "redact", rule_id: "r", redactions }));
+    const d = await agp({ edgeUrl: EDGE }).decide({ ...call, args });
+    expect(d).toMatchObject({ source: "edge", verdict: "redact" });
+    return appliedArgs(d, args);
+  };
+
+  it("PHI: Edge names fields as args.<field>; the value is redacted, not passed through", async () => {
+    expect(await edgeSays(["args.ssn"], { ssn: SSN, to: "x" })).toEqual({ ssn: null, to: "x" });
+    expect(await edgeSays(["args.p.ssn"], { p: { ssn: SSN } })).toEqual({ p: { ssn: null } });
+  });
+
+  it("strips only Edge's own prefix, once", async () => {
+    expect(await edgeSays(["args.args.ssn"], { args: { ssn: SSN } })).toEqual({ args: { ssn: null } });
+    expect(await edgeSays(["ssn"], { ssn: SSN })).toEqual({ ssn: null });
+    expect(await edgeSays(["argsum"], { argsum: SSN })).toEqual({ argsum: null });
+  });
+
+  it("Aurora paths are already relative, so a remaining args. is a real field", async () => {
+    const args = { args: { ssn: SSN }, ssn: "keep" };
+    fetchMock.mockResolvedValueOnce(
+      json(200, { ...AURORA_OK, decision: "redact", evidence: { rule_id: "r", redactions: ["args.ssn"] } }),
+    );
+    const d = await agp().decide({ ...call, args });
+    expect(d.source).toBe("aurora");
+    expect(appliedArgs(d, args)).toEqual({ args: { ssn: null }, ssn: "keep" });
   });
 });
