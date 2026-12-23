@@ -39,6 +39,8 @@ export interface Decision {
   policy_action?: string;
   rule_id?: string;
   reason?: string;
+  /** Dotted paths into the tool arguments to redact when `verdict` is "redact". Pass the
+   *  decision to `appliedArgs()` to apply them. */
   redactions?: string[];
   policy_id?: string | null;
   /** Edge only. */

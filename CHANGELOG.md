@@ -5,6 +5,17 @@ before 1.0, a minor bump marks a behaviour change.
 
 ## [Unreleased]
 
+### Added
+- **`appliedArgs(decision, args)`** returns a deep copy of the tool arguments with every
+  path in `decision.redactions` set to `null`, so a `redact` verdict can run the tool
+  without those fields, as `Decision.applied_args()` does in the Python SDK. Paths that
+  aren't in the arguments are skipped and the input is never modified (TRUS-2298).
+
+### Changed
+- **`decision.redactions` from Edge no longer carries the `args.` prefix**: `args.ssn` is
+  now `ssn`, the same as from Aurora. If your code strips `args.` itself, that step
+  becomes a no-op; if it matches on the prefixed form, update it (TRUS-2298).
+
 ### Removed
 - **`zod` is no longer a dependency.** Nothing in the SDK imported it; it was listed
   when the package was scaffolded. Installing `@trustmodel/sdk` no longer pulls in
