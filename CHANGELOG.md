@@ -5,11 +5,16 @@ before 1.0, a minor bump marks a behaviour change.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-24
+
+Behaviour changes below; before 1.0 a minor bump marks them.
+
 ### Added
 - **`appliedArgs(decision, args)`** returns a deep copy of the tool arguments with every
   path in `decision.redactions` set to `null`, so a `redact` verdict can run the tool
   without those fields, as `Decision.applied_args()` does in the Python SDK. Paths that
-  aren't in the arguments are skipped and the input is never modified (TRUS-2298).
+  aren't in the arguments are skipped and the input is never modified. Instances of your
+  own classes come back as plain objects (TRUS-2298).
 
 ### Changed
 - **`decision.redactions` from Edge no longer carries the `args.` prefix**: `args.ssn` is
