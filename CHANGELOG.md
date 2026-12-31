@@ -5,6 +5,23 @@ before 1.0, a minor bump marks a behaviour change.
 
 ## [Unreleased]
 
+### Security
+- **`appliedArgs()` no longer skips a redaction path silently (TRUS-2922).** A path that
+  matched nothing in the arguments used to look like a successful redaction, and the tool
+  got the value. This is a behaviour change:
+  - After an **Edge** decision, or any decision whose `source` isn't `"aurora"`, a path
+    that isn't in the arguments throws `TrustModelError` with code `validation_error`
+    and nothing is returned. Edge names only arguments that are present, so this is
+    always a mismatch, for example an argument whose own name contains a dot (`"p.ssn"`).
+    Don't run the tool. Pass the decision itself: an object with only `redactions` has
+    no `source` and is treated the same way.
+  - After an **Aurora** decision, it calls `console.warn` once per call and returns the
+    copy as before. A policy's redact path is sent even when the call has no such field,
+    so a miss can be normal. This covers `$.<field>` paths, which the SDK doesn't resolve.
+
+  The error and the warning name the paths only, never argument values. Same rule as the
+  Python SDK's `Decision.applied_args()`.
+
 ## [0.7.0] - 2026-12-24
 
 Behaviour changes below; before 1.0 a minor bump marks them.
