@@ -77,7 +77,9 @@ if (decision.verdict !== "allow") {
 
 // A "redact" verdict blocks above. To run the tool without the redacted fields instead,
 // handle it before that check: `appliedArgs` (exported by @trustmodel/sdk) returns a
-// deep copy of the arguments with every redacted path set to null.
+// deep copy of the arguments with every redacted path set to null. Pass the decision
+// itself: a path that isn't in the arguments throws after an Edge decision (don't run
+// the tool) and logs a console.warn after an Aurora one; it is never skipped silently.
 //   if (decision.verdict === "redact") return sendEmail(appliedArgs(decision, args));
 
 // The organization's active governed agents: [{ id, slug, name }], ordered by name.
